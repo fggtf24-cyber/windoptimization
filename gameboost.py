@@ -12,6 +12,11 @@
 """
 import _winapi, base64, codecs, csv, ctypes, fnmatch, glob, hashlib, heapq, io, json, os, re, shutil, stat, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, winreg
 from array import array
+import storage_scan as storage
+import move_paths
+import old_versions
+import graphics
+import windows_apps
 from difflib import SequenceMatcher
 from ctypes import byref, sizeof, wintypes
 from pathlib import Path
@@ -218,12 +223,12 @@ def disable(st):
 
 def wanted(st):
     """Нужен ли фоновый агент. tray_on — держать его всегда, даже без оптимизации и автоочистки."""
-    return bool(st["applied"] or st["auto_on"] or st["int_on"] or st["tray_on"])
+    return bool(st["applied"] or st["auto_on"] or st["int_on"] or st["tray_on"] or st.get("startup"))
 
 
 def sync_agent(st):
     """Фоновый агент живёт в Планировщике: старт при входе, с правами админа, без лимита времени."""
-    if wanted(st):
+    if st.get("startup") or st["applied"] or st["auto_on"] or st["int_on"]:
         a, exe = AGENT_ARGS.replace("'", "''"), EXE.replace("'", "''")
         ps(f"$t=Get-ScheduledTask GameBoost -EA 0; if(-not $t -or $t.Actions[0].Execute -ne '{exe}' -or $t.Actions[0].Arguments -ne '{a}'){{"
            "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0;"
@@ -232,6 +237,8 @@ def sync_agent(st):
            "Start-ScheduledTask GameBoost")
     else:
         ps("Unregister-ScheduledTask GameBoost -Confirm:$false -EA 0")  # сам агент завершится, увидев state.json
+        if st["tray_on"] and not agent_alive():
+            subprocess.Popen(f'"{EXE}" {AGENT_ARGS}', env=fresh_env(), creationflags=subprocess.DETACHED_PROCESS)
 
 
 def agent_running():
@@ -245,7 +252,12 @@ def open_gui():
 def agent_alive():
     """Мьютекс создан с правами администратора, поэтому обычному процессу в него «отказано», и это тоже значит «есть»."""
     k = ctypes.WinDLL("kernel32", use_last_error=True)
-    return bool(k.OpenMutexW(0x100000, False, AGENT_MUTEX)) or ctypes.get_last_error() == 5  # SYNCHRONIZE, ACCESS_DENIED
+    k.OpenMutexW.restype = wintypes.HANDLE
+    handle = k.OpenMutexW(0x100000, False, AGENT_MUTEX)
+    if not handle:
+        return ctypes.get_last_error() == 5
+    k.CloseHandle(wintypes.HANDLE(handle))
+    return True
 
 
 def wake_agent():
@@ -457,7 +469,7 @@ CATEGORIES = [
     ("Браузеры", [b + rf"\*\{c}" for b in BROWSERS for c in ("Cache", "Code Cache", "GPUCache")]
      + [L + r"\Mozilla\Firefox\Profiles\*\cache2", L + r"\Opera Software\Opera*\Cache"], 0, True, "закройте их"),
     ("Steam / Epic / Discord", [L + r"\Steam\htmlcache", L + r"\EpicGamesLauncher\Saved\webcache*",
-                                R + r"\discord\Cache", R + r"\discord\Code Cache"], 0, True, "веб-кэш"),
+                                R + r"\discord\Cache", R + r"\discord\Code Cache", R + r"\discord\GPUCache"], 0, True, "веб-кэш"),
     ("Кэш шейдеров", [L + r"\D3DSCache", L + r"\NVIDIA\DXCache", L + r"\NVIDIA\GLCache",
                       L + r"\AMD\DxCache", L + r"\AMD\DxcCache", L + r"\AMD\VkCache",
                       R + r"\NVIDIA\ComputeCache", r"C:\ProgramData\NVIDIA Corporation\NV_Cache"],
@@ -529,17 +541,20 @@ def clean_winold(cat):
     """Windows.old принадлежит системе: сначала права группе «Администраторы», потом удаление.
     icacls /setowner, а не takeown /D Y: у takeown ответ «Y» зависит от языка Windows."""
     before = scan(cat)
-    for d in (p for p in cat[1] if os.path.isdir(p)):
-        run("icacls", d, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q")
-        run("icacls", d, "/grant", "*S-1-5-32-544:F", "/T", "/C", "/Q")
-        run("cmd", "/c", "rd", "/s", "/q", d)  # rd не заходит в junction, удаляет только их самих
+    for d in (p for p in cat[1] if os.path.isdir(p) and nc(os.path.realpath(p)) == nc(p)):
+        run("icacls", d, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q", "/L")
+        run("icacls", d, "/grant", "*S-1-5-32-544:F", "/T", "/C", "/Q", "/L")
+        if not wipe(lp(d)):
+            raise OSError(tr("Не удалось очистить ", "Could not clean ") + d)
     return max(0, before - scan(cat))
 
 
 def clean_winsxs(cat):
     """Старые версии компонентов в WinSxS. Вручную там удалять нельзя, только DISM; размер известен лишь после."""
     free = shutil.disk_usage(SYSTEM_DRIVE).free
-    run("dism", "/Online", "/Cleanup-Image", "/StartComponentCleanup")
+    code, _ = run("dism", "/Online", "/Cleanup-Image", "/StartComponentCleanup")
+    if code not in (0, 3010):
+        raise OSError(f"DISM ({code})")
     return max(0, shutil.disk_usage(SYSTEM_DRIVE).free - free)
 
 
@@ -558,63 +573,98 @@ def _is_link(p):
     return os.path.islink(p) or Path(p).is_junction()
 
 
-def _walk(cat):
-    """Обходит папки категории, НЕ заходя в симлинки/junction (чтобы не удалить чужое)."""
+def clean_issue(report, message):
+    if report is not None:
+        report["skipped"] += 1
+        if len(report["errors"]) < 5:
+            report["errors"].append(str(message))
+
+
+def _walk(cat, report=None):
+    """Не переходить по ссылкам, даже если они входят в шаблон пути к кэшу."""
+    seen = set()
     for pat in cat[1]:
         for root in glob.glob(pat):
-            for d, subdirs, names in os.walk(root):
+            actual = os.path.realpath(root)
+            if nc(actual) != nc(root):
+                # Разрешены только наши перенесённые данные и только ожидаемый подкаталог.
+                if not any(nc(root).startswith(nc(link) + os.sep) and
+                           nc(actual) == nc(os.path.join(dest, os.path.relpath(root, link)))
+                           for link, dest in mv_moved().items() if is_profile_path(link) or data_target(dest)):
+                    clean_issue(report, root)
+                    continue
+                root = actual
+            if nc(root) in seen or not os.path.isdir(root):
+                continue
+            seen.add(nc(root))
+            for d, subdirs, names in os.walk(root, onerror=lambda e: clean_issue(report, e)):
                 subdirs[:] = [s for s in subdirs if not _is_link(os.path.join(d, s))]
                 yield root, d, names
 
 
-def _old_files(cat):
+def _old_files(cat, report=None):
     cutoff = time.time() - cat[2]
-    for _, d, names in _walk(cat):
+    for _, d, names in _walk(cat, report):
         for n in names:
             p = os.path.join(d, n)
             try:
                 s = os.lstat(p)
+                if s.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
                 if s.st_mtime <= cutoff:
                     yield p, s.st_size
-            except OSError:
-                pass
+            except OSError as e:
+                clean_issue(report, e)
+
+
+def bin_info():
+    info = RBInfo(sizeof(RBInfo))
+    code = ctypes.windll.shell32.SHQueryRecycleBinW(None, byref(info))
+    if code:
+        raise OSError(f"SHQueryRecycleBinW (0x{code & 0xffffffff:08X})")
+    return info
 
 
 def scan(cat):
     if isinstance(cat[1], str):
         return -1  # размер заранее не узнать
     if cat[1] is None:
-        i = RBInfo(sizeof(RBInfo))
-        ctypes.windll.shell32.SHQueryRecycleBinW(None, byref(i))
-        return i.i64Size
+        try:
+            return bin_info().i64Size
+        except OSError:
+            return -1
     return sum(size for _, size in _old_files(cat))
 
 
-def clean(cat, tick=None):
-    """Удаляет файлы; занятые программами пропускает. Возвращает освобождённые байты. tick(сделано, всего) — для полоски."""
+def clean(cat, tick=None, report=None):
+    """Размер обработанных файлов. Реальное изменение места измеряет clean_disk."""
     if len(cat) > 5:
         return cat[5](cat)
     if cat[1] is None:
-        size = scan(cat)
-        ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 7)  # без подтверждения/звука
-        return size
-    freed, files = 0, list(_old_files(cat))
+        before = bin_info()
+        if not before.i64NumItems:
+            return 0
+        code = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 7)
+        left = bin_info()
+        if code or left.i64NumItems:
+            clean_issue(report, f"{cat[0]} (0x{code & 0xffffffff:08X})")
+        return max(0, before.i64Size - left.i64Size)
+    removed, files = 0, list(_old_files(cat, report))
     for i, (p, size) in enumerate(files):
         if tick and i % 25 == 0:
             tick(i, len(files))
         try:
-            os.chmod(p, stat.S_IWRITE)
-            os.remove(p)
-            freed += size
-        except OSError:
-            pass
+            remove_file(p)
+            removed += size
+        except OSError as e:
+            clean_issue(report, e)
     dirs = [d for root, d, _ in _walk(cat) if d != root]
     for d in reversed(dirs):
         try:
             os.rmdir(d)  # только пустые
         except OSError:
             pass
-    return freed
+    return removed
 
 
 def human(n):
@@ -820,36 +870,71 @@ def tree_forget(t, path):
     return size
 
 
-def wipe(path):
-    """Удаляет навсегда всё, что получится; занятое пропускает. Ссылки и junction убирает сами по себе,
-    не заходя внутрь: иначе удалилось бы содержимое папки, на которую они указывают."""
-    def rm(p):
+def remove_file(p):
+    try:
+        os.remove(p)
+    except PermissionError:
+        # У занятого файла права не меняем. Снимаем только признак «только чтение».
+        s = os.lstat(p)
+        if not s.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY or s.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise
+        os.chmod(p, stat.S_IWRITE)
         try:
-            os.chmod(p, stat.S_IWRITE)
             os.remove(p)
         except OSError:
-            pass
+            os.chmod(p, s.st_mode)
+            raise
 
-    if os.path.isdir(path) and not _is_link(path):
-        for e in os.scandir(path):
-            if _is_link(e.path):
-                try:
-                    os.rmdir(e.path) if e.is_dir() else os.remove(e.path)
-                except OSError:
-                    pass
-            elif e.is_dir(follow_symlinks=False):
-                wipe(e.path)
-            else:
-                rm(e.path)
+
+def wipe(path, errors=None):
+    """Итеративно, без перехода по точкам повторной обработки. Возвращает ошибки с путями."""
+    stack = [(path, False)]
+    while stack:
+        p, empty = stack.pop()
         try:
-            os.rmdir(path)
-        except OSError:
-            pass
-    elif _is_link(path) and os.path.isdir(path):
-        os.rmdir(path)
-    else:
-        rm(path)
+            if empty:
+                os.rmdir(p)
+                continue
+            attrs = os.lstat(p).st_file_attributes
+            if not attrs & stat.FILE_ATTRIBUTE_DIRECTORY:
+                remove_file(p)
+            elif attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                os.rmdir(p)
+            else:
+                stack.append((p, True))
+                with os.scandir(p) as entries:
+                    stack.extend((e.path, False) for e in entries)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if errors is not None and len(errors) < 5:
+                errors.append(f"{p.removeprefix(LONG_PREFIX)} — {e.strerror or e} ({e.winerror or e.errno})")
     return not os.path.lexists(path)
+
+
+LONG_PREFIX = "\\\\?\\"
+
+
+def scanned_item(t, path):
+    """Проверка по снимку и по диску, в том числе при подмене родителя ссылкой после сканирования."""
+    if not t or t.running or not t.root or not os.path.isabs(path) or os.path.normpath(path) != path:
+        return False
+    if not nc(path).startswith(nc(t.path).rstrip(os.sep) + os.sep) or nc(path) == nc(t.path):
+        return False
+    parent = tree_node(t, os.path.dirname(path))
+    if not parent:
+        return False
+    name = os.path.basename(path)
+    folder = any(c.name == name for c in parent.dirs)
+    if not folder and not any(n == name for n, _, _ in parent.files()):
+        return False
+    if nc(os.path.realpath(path)) != nc(path) or protected(path):
+        return False
+    try:
+        attrs = os.lstat(lp(path)).st_file_attributes
+    except FileNotFoundError:
+        return True  # уже исчез с диска, уберём его из снимка
+    return not attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT and bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY) == folder
 
 
 def tree_refresh(t, path):
@@ -887,7 +972,10 @@ def protected(path):
     win = os.path.normcase(W)
     if p == win or p.startswith(win + os.sep):
         return True
-    keep = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE")]
+    if os.path.splitdrive(p)[1] in (r"\program files", r"\program files (x86)", r"\users", r"\programdata",
+                                    r"\system volume information", r"\$recycle.bin"):
+        return True
+    keep = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE", "APPDATA", "LOCALAPPDATA")]
     return any(k and (p == os.path.normcase(k) or os.path.normcase(k).startswith(p + os.sep)) for k in keep)
 
 
@@ -914,7 +1002,7 @@ SOFT = UNINSTALL_VIEWS  # где программы хранят настрой�
 UNINSTALL_REQ = STATE.with_name("uninstall")  # путь, по которому нажали «Удалить через Яйцечист»
 REG_BACKUP = STATE.with_name("reg-backup")
 MENU_KEYS = [rf"Software\Classes\{c}\shell\YaytsechistUninstall" for c in ("lnkfile", "exefile")]
-APPS, LEFT, PROC = {}, {}, None
+APPS, LEFT, PROC, UNINSTALLING = {}, {}, None, None
 VERSION_NOISE = re.compile(r"\(.*?\)|\b(?:v?\d+(?:\.\d+)+|x64|x86|64-bit|32-bit|amd64|win64|win32)\b", re.I)
 CORP = re.compile(r"\b(?:corporation|corp|inc|ltd|llc|gmbh|limited|co|ag|sa)\b", re.I)
 # такие имена слишком общие: папку с ними не считаем остатком, даже если совпало
@@ -1136,7 +1224,10 @@ def file_roots():
     roots = [e("ProgramFiles"), e("ProgramFiles(x86)"), e("ProgramW6432"), e("ProgramData"), R, L, os.path.join(L, "Programs"),
              os.path.join(e("USERPROFILE"), "AppData", "LocalLow"), os.path.join(R, menu), os.path.join(e("ProgramData"), menu),
              os.path.join(e("USERPROFILE"), "Desktop"), os.path.join(e("PUBLIC"), "Desktop")]
-    return list({os.path.normcase(r): r for r in roots if r and os.path.isdir(r)}.values())
+    for drive in mv_drives():
+        roots.extend((drive["target"], drive["root"] + "Program Files", drive["root"] + "Program Files (x86)"))
+    return list({nc(r): r for r in roots if r and os.path.isdir(r) and nc(os.path.realpath(r)) == nc(r)
+                 and nc(r) != nc(os.path.splitdrive(r)[0] + os.sep)}.values())
 
 
 def dir_size(p):
@@ -1151,6 +1242,27 @@ def dir_size(p):
     return total
 
 
+def profile_paths(family):
+    if family == "firefox":
+        return [os.path.join(base, "Mozilla", "Firefox") for base in (L, R)]
+    if family == "discord":
+        return [os.path.join(R, "discord")]
+    return []
+
+
+def is_profile_path(path):
+    return any(nc(path) == nc(p) for family in ("firefox", "discord") for p in profile_paths(family))
+
+
+def app_family(a):
+    name = norm(VERSION_NOISE.sub(" ", a["name"]))
+    if name in ("mozillafirefox", "firefox") and "mozilla" in norm(a["publisher"]):
+        return "firefox"
+    if name == "discord" and "discord" in norm(a["publisher"]):
+        return "discord"
+    return ""
+
+
 def leftovers(a, roots=None, soft=SOFT, adobe_roots=None):
     """Что осталось от программы: папка установки, папки с её именем в Program Files, AppData, ProgramData,
     в «Пуске», ярлыки на рабочем столе, её ключи в реестре и сама запись об установке."""
@@ -1161,18 +1273,45 @@ def leftovers(a, roots=None, soft=SOFT, adobe_roots=None):
 
     def ok(p):  # не корень, не системное и внутри нет другой установленной программы
         n = os.path.normcase(p)
-        return n not in keep and not protected(p) and not any(o == n or o.startswith(n + os.sep) for o in others)
+        return (n not in keep and not protected(p) and
+                not any(o == n or o.startswith(n + os.sep) or n.startswith(o + os.sep) for o in others))
 
     def ours(entry):
         if entry.is_dir(follow_symlinks=False) and not _is_link(entry.path):
             return norm(entry.name) in names
         return entry.name.lower().endswith(".lnk") and norm(entry.name[:-4]) in names
 
-    found = {}
-    if (home := app_home(a)) and os.path.isdir(home) and ok(home):
-        found[os.path.normcase(home)] = home
-        if _is_link(home) and os.path.isdir(real := mv_readlink(home)) and ok(real):  # перенесена Яйцечистом на другой диск
-            found[os.path.normcase(real)] = real
+    found, review = {}, set()
+    home = app_home(a)
+    family = app_family(a)
+    candidates = [home] if home else []
+    if family:
+        candidates.extend(profile_paths(family))
+        if family == "discord":
+            candidates.append(os.path.join(L, "Discord"))
+    # Даже если удалитель уже снял ссылку, история знает, куда перенесли файлы.
+    # Чужие junction и сменившие цель ссылки не дают права удалять их содержимое.
+    moves = {nc(k): v for k, v in mv_records().items()}
+    if home:
+        candidates.extend(k for k, v in moves.items() if data_target(v) and data_key(home) in nc(v).split(os.sep))
+    for p in candidates:
+        if not ok(p):
+            continue
+        dest = moves.get(nc(p))
+        if os.path.lexists(p):
+            if _is_link(p):
+                if not dest or not matching_link(p, dest):
+                    continue
+            elif not os.path.isdir(p):
+                continue
+            else:
+                dest = None
+            found[nc(p)] = p
+        if dest and ok(dest) and os.path.isdir(dest) and nc(os.path.realpath(dest)) == nc(dest):
+            found[nc(dest)] = dest
+            review.add(nc(dest))
+        if dest or is_profile_path(p):
+            review.add(nc(p))
     for root in roots:
         try:
             kids = list(os.scandir(root))
@@ -1190,7 +1329,17 @@ def leftovers(a, roots=None, soft=SOFT, adobe_roots=None):
         found.update((os.path.normcase(p), p) for p, f, tok in adobe_folders(adobe_roots) if f == fam and adobe_match(tok, a) and ok(p))
     paths = sorted(found.values(), key=len)
     paths = [p for i, p in enumerate(paths) if not any(p.lower().startswith(q.lower() + os.sep) for q in paths[:i])]  # вложенное уйдёт с родителем
-    items = [sized(p) for p in paths]
+    items = []
+    for p in paths:
+        try:
+            item = sized(p)
+        except OSError:
+            continue
+        # По одному совпадению имени нельзя автоматически удалить личные данные.
+        if nc(p) in review or is_profile_path(p) or any(nc(p).startswith(nc(base) + os.sep) for base in (R, L)) or \
+                (item["kind"] == "dir" and (not home or nc(p) != nc(home))):
+            item["review"] = True
+        items.append(item)
     regs = []
     for hive, base in soft:
         for c in reg_children(hive, base):
@@ -1199,8 +1348,11 @@ def leftovers(a, roots=None, soft=SOFT, adobe_roots=None):
             elif pub and norm(c) == pub:
                 regs += [rf"{hive}\{base}\{c}\{cc}" for cc in reg_children(hive, rf"{base}\{c}") if norm(cc) in names]
     if key_exists(a["id"]):
+        # Ручной поиск до деинсталляции видит ещё действующую программу.
         regs.append(a["id"])
-    return items + [{"kind": "reg", "path": r, "size": None} for r in dict.fromkeys(regs)]
+        for item in items:
+            item["review"] = True
+    return items + [{"kind": "reg", "path": r, "size": None, "review": True} for r in dict.fromkeys(regs)]
 
 
 # Adobe держит настройки по версиям: Adobe\After Effects\26.0, Adobe\Adobe Photoshop 2025, Adobe Illustrator 30 Settings.
@@ -1269,13 +1421,21 @@ def remove_leftover(item, roots):
     p = item["path"]
     if item["kind"] == "reg":
         REG_BACKUP.mkdir(parents=True, exist_ok=True)
-        run("reg", "export", p, str(REG_BACKUP / f"{time.strftime('%Y%m%d-%H%M%S')}-{norm(p)[-40:]}.reg"), "/y", "/reg:64")
-        run("reg", "delete", p, "/f", "/reg:64")
+        backup = REG_BACKUP / f"{time.time_ns()}-{norm(p)[-40:]}.reg"
+        code, _ = run("reg", "export", p, str(backup), "/reg:64")
+        if code or not backup.is_file() or not backup.stat().st_size:
+            return False
+        if run("reg", "delete", p, "/f", "/reg:64")[0]:
+            return False
         return not key_exists(p)
     if protected(p):
         return False
-    if _is_link(p) and os.path.isdir(p):
-        os.rmdir(p)  # junction: убрать только ссылку, а не то, на что она ведёт
+    if nc(os.path.realpath(os.path.dirname(p))) != nc(os.path.dirname(p)):
+        return False
+    if _is_link(p):
+        if not Path(p).is_junction():
+            return False
+        os.rmdir(p)  # включая оборванную ссылку, не трогаем её цель
     gone = not os.path.lexists(p) or recycle(p)
     parent = os.path.dirname(p)
     if gone and os.path.normcase(parent) not in {os.path.normcase(r) for r in roots} and not protected(parent):
@@ -1361,6 +1521,7 @@ MV_NOT_MAIN = re.compile(r"(?i)^(?:vc_?redist|vcredist|dxsetup|dotnet|createdump
 MV_GENERIC = re.compile(r"(?i)^(?:electron|chromium|nw\.js|application|app|launcher|bootstrapper|setup|.*operating system.*|\W*)$")
 MV_CORP = re.compile(r"^(?:adobe|microsoft|nvidia|google|mozilla|autodesk|corel|maxon|logitech|logi|topaz|izotope|amd|intel|asus|msi)")
 MVS = MVJ = MVU = None  # последний поиск программ, последний перенос, запущенный удалитель
+MOVE_LOCK = threading.Lock()
 
 
 class MoveCancelled(Exception):
@@ -1441,7 +1602,7 @@ def mv_drives():
         saved = st["move_dirs"].get(letter, "")
         target = saved if saved[:2].upper() == letter else os.environ.get("ProgramFiles", root + "Program Files") if system else root + "Program Files"
         out.append({"root": root, "letter": letter, "label": label, "fs": fs, "total": u.total, "free": u.free, "system": system, "target": target,
-                    "hdd": bool(is_hdd(letter))})
+                    "hdd": is_hdd(letter)})
     return out
 
 
@@ -1484,7 +1645,8 @@ def mv_lift(path, parts):
 
 
 def mv_main(name):
-    return name.lower().endswith(".exe") and not NOT_MAIN.match(name) and not MV_NOT_MAIN.match(name)
+    return (name.lower().endswith(".exe") and not NOT_MAIN.match(name) and not MV_NOT_MAIN.match(name)
+            and not re.search(r"(?:setup|installer)(?:[-_. ]v?[\d.]+)?\.exe$", name, re.I))
 
 
 def mv_find(root, job=None, depth=7):
@@ -1584,7 +1746,11 @@ def mv_reg_for(path, apps, name):
     like = [a for a in hits if mv_like(a["name"], path) or norm(name) and norm(VERSION_NOISE.sub(" ", a["name"])) in (norm(name), norm(os.path.basename(path)))]
     if not hits:  # удалитель вне папки (NVIDIA: rundll32): только точное совпадение имени
         want = {norm(name), norm(os.path.basename(path))} - {""}
-        like = [a for a in apps if norm(VERSION_NOISE.sub(" ", a["name"])) in want]
+        # Одноимённая копия после переустановки Windows не должна запускать
+        # удалитель зарегистрированной программы из соседней папки.
+        like = [a for a in apps if not a["location"] and norm(VERSION_NOISE.sub(" ", a["name"])) in want]
+        if len(like) != 1:
+            return None
     return (like or (hits if len(hits) == 1 else [None]))[0]
 
 
@@ -1621,7 +1787,7 @@ def exe_info(path):
     if ver_dll.VerQueryValueW(buf, r"\VarFileInfo\Translation", byref(p), byref(size)) and size.value >= 4:
         raw = ctypes.string_at(p, size.value)
         langs = [f"{int.from_bytes(raw[i:i + 2], 'little'):04x}{int.from_bytes(raw[i + 2:i + 4], 'little'):04x}" for i in range(0, len(raw) - 3, 4)]
-    for key in ("ProductName", "FileDescription", "CompanyName", "Comments"):
+    for key in ("ProductName", "FileDescription", "CompanyName", "Comments", "ProductVersion", "FileVersion", "OriginalFilename"):
         for code in langs + ["040904b0", "040904e4", "041904b0"]:
             if ver_dll.VerQueryValueW(buf, rf"\StringFileInfo\{code}\{key}", byref(p), byref(size)) and size.value > 1:
                 if value := ctypes.wstring_at(p, size.value).split("\0")[0].strip():
@@ -1759,39 +1925,62 @@ def mv_measure(p):
     return size, count
 
 
+def atomic_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def mv_records():
     try:
-        return json.loads(MOVED.read_text("utf-8"))
-    except (OSError, ValueError):
+        m = json.loads(MOVED.read_text("utf-8"))
+    except FileNotFoundError:
         return {}
+    if not isinstance(m, dict) or not all(isinstance(k, str) and isinstance(v, str) and
+                                          os.path.isabs(k) and os.path.isabs(v) for k, v in m.items()):
+        raise ValueError(str(MOVED))
+    return m
 
 
 def mv_record(link, dest):
     m = {k: v for k, v in mv_records().items() if nc(k) != nc(link)}
     if nc(link) != nc(dest):
         m[link] = dest
-    MOVED.parent.mkdir(parents=True, exist_ok=True)
-    MOVED.write_text(json.dumps(m, ensure_ascii=False, indent=1), "utf-8")
+    atomic_json(MOVED, m)
+
+
+def matching_link(link, dest):
+    try:
+        return Path(link).is_junction() and nc(mv_readlink(link)) == nc(dest)
+    except OSError:
+        return False
 
 
 def mv_moved():
-    """Переносы Яйцечиста, у которых ссылка на месте и ведёт куда надо. Остальные записи забываем."""
-    m = {link: dest for link, dest in mv_records().items()
-         if _is_link(link) and os.path.isdir(dest) and nc(mv_readlink(link)) == nc(dest)}
-    if m != mv_records():
-        MOVED.write_text(json.dumps(m, ensure_ascii=False, indent=1), "utf-8")
-    return m
+    """Не забывать историю при отключённом диске, пропавшей ссылке или после удаления программы."""
+    return {link: dest for link, dest in mv_records().items()
+            if matching_link(link, dest) and os.path.isdir(dest) and nc(os.path.realpath(dest)) == nc(dest)}
+
+
+def mv_warnings():
+    return [f"{link} → {dest}" for link, dest in mv_records().items()
+            if (os.path.lexists(link) or os.path.isdir(dest)) and
+            (not matching_link(link, dest) or not os.path.isdir(dest) or nc(os.path.realpath(dest)) != nc(dest))]
 
 
 MV_CACHE = STATE.with_name("programs.json")  # прошлый поиск: при запуске программы видны сразу, а поиск идёт тихо в фоне
 
 
-def mv_cache_load():
+def mv_cache_load(roots=None):
     try:
         items = json.loads(MV_CACHE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return {i["id"]: i for i in items if isinstance(i, dict) and i.get("id") and os.path.isdir(i.get("path", ""))}
+    return {i["id"]: i for i in items if isinstance(i, dict) and i.get("id") and (roots is None or i.get("path","")[:3].upper() in roots) and os.path.isdir(i.get("path", ""))}
 
 
 def mv_cache_save(s=None):
@@ -1814,7 +2003,13 @@ class MvScan:
 def mv_scan_run(s):
     """Все несъёмные диски: сначала папки с программами, потом названия и значки, потом размеры."""
     try:
-        mv_recover()
+        with MOVE_LOCK:
+            s.warnings = []
+            try:
+                mv_recover()
+            except (OSError, ValueError, KeyError) as e:
+                s.warnings.append(str(e))
+            s.warnings.extend(mv_warnings())
         cache = mv_cache_load()
         if cache:  # показываем прошлый список сразу, новый соберём рядом и подменим целиком
             s.apps, s.cached, s.gen = dict(cache), True, s.gen + 1
@@ -1824,21 +2019,31 @@ def mv_scan_run(s):
                 old, base = homes.get(nc(h)), norm(os.path.basename(h))
                 if not old or base in norm(a["name"]) and base not in norm(old["name"]):
                     homes[nc(h)] = a
-        found, links = {}, {}
+        found = {}
         for d in drives:
-            f, l = mv_find(d["root"], s)
-            found.update(f)
-            links.update(l)
-        moved = mv_moved()
-        links.update({nc(dest): link for link, dest in moved.items()})
-        mine = {nc(l) for l in moved}
+            found.update(mv_find(d["root"], s)[0])
+        cloud = str(adobe_root() / "Adobe Creative Cloud")
+        # Do not let a helper exe hide the suite or classify shared plug-ins as standalone apps.
+        found.pop(nc(str(adobe_root())),None)
+        for key in list(found):
+            if storage.inside(key,str(adobe_root() / "Common")):
+                found.pop(key)
+        if os.path.isfile(os.path.join(cloud,"ACC","Creative Cloud.exe")) and not _is_link(cloud):
+            found[nc(cloud)] = [cloud,[os.path.join(cloud,"ACC","Creative Cloud.exe")]]
+        moved = {k: v for k, v in mv_moved().items() if not is_profile_path(k) and not data_target(v)}
+        links = {nc(dest): link for link, dest in moved.items()}  # только подтверждённые переносы
         letters = {d["letter"].upper() for d in drives}
         for key, a in homes.items():  # программы из реестра, до которых обход не дошёл
             if key not in found and mv_path_ok(h := app_home(a)):
                 found[key] = [h, mv_exes(h)]
-        for key, link in links.items():
-            if key not in found and nc(link) in mine and os.path.isdir(dest := moved[next(k for k in moved if nc(k) == nc(link))]):
-                found[key] = [dest, mv_exes(dest)]
+        for origin, dest in moved.items():
+            if nc(origin)==nc(str(adobe_root()/"Common")) or storage.inside(origin,str(adobe_root().parent/"Common Files"/"Adobe")):
+                for key in list(found):
+                    if storage.inside(key,dest):
+                        found.pop(key)
+                continue
+            if nc(dest) not in found and (exes := mv_exes(dest) or mv_deep_exes(dest)):
+                found[nc(dest)] = [dest, exes]
         own = nc(os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__)))
         kept = []
         for key in sorted(found, key=len):  # вложенное — часть программы выше
@@ -1850,10 +2055,9 @@ def mv_scan_run(s):
         for key in kept:
             path, exes = found[key]
             home = links.get(key, "")
-            if home and home[:2].upper() == path[:2].upper() and nc(home) not in mine:
-                home = ""  # чужая ссылка в пределах диска — не наш перенос
             a = homes.get(key) or (homes.get(nc(home)) if home else None)
-            if old := cache.get(path):  # уже знакомая программа: название и значок с прошлого раза
+            old = cache.get(path)
+            if old and old.get("reg", "") == (a["id"] if a else "") and old.get("version") and a and a["version"] == old["version"]:
                 fresh[path] = {**old, "home": home, "used": max(old.get("used") or 0, mv_used(path, home, exes, a, runs))}
                 continue
             exes = exes + [e for e in mv_deep_exes(path) if e not in exes]
@@ -1870,7 +2074,8 @@ def mv_scan_run(s):
                     break
                 pic = icon_data(alt)  # у главного exe бывает пустой значок: берём у соседа
             fresh[path] = {"id": path, "path": path, "name": a["name"] if a else mv_name(info, path),
-                            "publisher": (a["publisher"] if a else "") or info.get("CompanyName", ""), "version": a["version"] if a else "",
+                            "publisher": (a["publisher"] if a else "") or info.get("CompanyName", ""),
+                            "version": (a["version"] if a else "") or info.get("ProductVersion") or info.get("FileVersion", ""),
                             "drive": path[:2].upper(), "home": home, "size": None, "icon": pic, "uninst": bool(mv_uninstaller(path)),
                             "reg": a["id"] if a else "", "used": mv_used(path, home, exes, a, runs)}
         if s.cached:
@@ -1880,8 +2085,14 @@ def mv_scan_run(s):
                     fresh[new["id"]] = new
             s.apps, s.gen = fresh, s.gen + 1
         s.phase = "sizes"
+        try:
+            running = version_references()
+        except OSError:
+            running = None
         for item in list(s.apps.values()):
             item["size"] = mv_measure(item["path"])[0]
+            item["availability"] = availability(item, running)
+        s.gen += 1
         s.phase = "done"
         s.running = False
         mv_cache_save(s)
@@ -1972,7 +2183,12 @@ def mv_about(a, lang):
 
 
 def mv_public(a):
-    return {k: a.get(k) for k in ("id", "name", "publisher", "version", "path", "drive", "home", "size", "icon", "reg", "used", "uninst")}
+    out = {k: a.get(k) for k in ("id", "name", "publisher", "version", "path", "drive", "home", "size", "icon", "reg", "used", "uninst")}
+    out["profiles"] = True
+    out["availability"] = a.get("availability", "")
+    out["family"] = old_versions.key(a["name"])
+    out["release"] = old_versions.release_scope(a["path"],a.get("version") or "")
+    return out
 
 
 def mv_busy(paths):
@@ -2001,57 +2217,554 @@ def mv_kill(paths):
 
 
 def mv_free_name(path):
-    if not os.path.lexists(path):
+    if not os.path.lexists(lp(path)):
         return path
     i = 2
-    while os.path.lexists(f"{path} ({i})"):
+    while os.path.lexists(lp(f"{path} ({i})")):
         i += 1
     return f"{path} ({i})"
 
 
-def mv_plan(a, letter):
-    """Что и куда переносить, и можно ли. src — где файлы сейчас, link — путь, по которому программу знает Windows."""
+def check_driver_folder(path):
+    r"""Проверяем также каталог издателя и подпапки пакета вроде Drivers\amd64."""
+    folder = Path(path)
+    candidates = [folder, folder.parent, folder / "Drivers"]
+    for p in candidates:
+        if p == p.parent or not p.is_dir() or _is_link(p):
+            continue
+        with os.scandir(p) as entries:
+            types = {os.path.splitext(e.name)[1].lower() for e in entries if e.is_file(follow_symlinks=False)}
+        if ".inf" in types and types.intersection({".cat", ".sys"}):
+            raise OSError(tr("Обнаружен пакет драйверов. Оставь его на месте и используй установщик производителя. ",
+                             "Driver package detected. Leave it in place and use the manufacturer's installer. ") + str(p))
+
+
+def publish_junction(dest, link):
+    # CreateJunction при отказе может оставить пустой каталог и помешать откату.
+    # Создаём ссылку отдельно. На Windows rename не заменит чужой объект.
+    # mkdtemp задаёт 0700, и при запуске от администратора обычный
+    # пользователь теряет доступ к унаследовавшей эти права ссылке.
+    staging = os.path.join(os.path.dirname(link), ".yay-link-" + os.urandom(16).hex())
+    os.mkdir(staging)
+    pending = os.path.join(staging, "link")
+    try:
+        _winapi.CreateJunction(dest, pending)
+        if not matching_link(pending, dest):
+            raise OSError(link)
+        os.rename(pending, link)
+    finally:
+        for p in (pending, staging):
+            try:
+                os.rmdir(p)
+            except OSError:
+                pass
+
+
+def mv_part(src, link, target, letter, name):
+    if protected(src) or not os.path.isdir(src) or nc(os.path.realpath(src)) != nc(src):
+        raise OSError(tr("Недоступная или защищённая папка ", "Unavailable or protected folder ") + src)
+    if nc(src) != nc(link) and (not matching_link(link, src) or
+                                 not any(nc(k) == nc(link) and nc(v) == nc(src) for k, v in mv_records().items())):
+        raise OSError(tr("Изменилась ссылка ", "Link changed ") + link)
+    check_driver_folder(src)
+    back = nc(src) != nc(link) and link[:2].upper() == letter
+    dest = link if back else mv_free_name(os.path.join(target, name))
+    parent = os.path.dirname(dest)
+    if (not os.path.isabs(dest) or dest[:2].upper() != letter or protected(dest) or
+            nc(os.path.realpath(parent)) != nc(parent) or nc(os.path.realpath(os.path.dirname(link))) != nc(os.path.dirname(link))):
+        raise OSError(tr("Небезопасный путь ", "Unsafe path ") + dest)
+    if not back and vol_info(link[:3])[1].upper() not in ("NTFS", "REFS"):
+        raise OSError(tr("Нельзя создать ссылку на ", "Cannot create a junction on ") + link[:2])
+    return {"src": src, "link": link, "dest": dest, "back": back, "size": mv_measure(src)[0]}
+
+
+MV_MORE = {}  # дополнительные пути из диалога и отчёта, только в рамках текущей сессии
+
+
+def data_target(path):
+    return ".yaytsechist" in nc(path).split(os.sep)
+
+
+def mv_home(a):
+    return a.get("home") or a["path"]
+
+
+def data_key(home):
+    return hashlib.sha256(nc(home).encode("utf-8")).hexdigest()[:16]
+
+
+def mv_matcher(a):
+    full = VERSION_NOISE.sub(" ", a["name"]).strip()
+    pub = CORP.sub(" ", a.get("publisher") or "").strip()
+    names = {full, os.path.basename(mv_home(a))}
+    if pub and norm(full).startswith(norm(pub)):
+        names.add(norm(full)[len(norm(pub)):])
+    if app_family(a):
+        names.add(app_family(a))
+    if adobe_family(a) in ADOBE_APPS:
+        names.add(adobe_family(a))
+    return storage.Matcher(names, pub, BLOCK | MV_HOLDERS | MV_SKIP)
+
+
+def data_roots():
+    user = os.environ["USERPROFILE"]
+    return [L, R, os.path.join(user, "AppData", "LocalLow"), os.environ["ProgramData"], user,
+            os.environ["ProgramFiles"], os.environ.get("ProgramFiles(x86)", os.environ["ProgramFiles"]),
+            os.path.join(user, "Documents"), os.path.join(user, "Saved Games"),
+            os.path.join(user, ".config"), os.path.join(user, ".cache"), os.path.join(L, "Programs"),
+            os.path.join(user, "Documents", "My Games"), os.path.join(os.environ["PUBLIC"], "Documents")]
+
+
+def mv_shared(a, path):
+    """Исключить системные области, чужие профили, общие папки и другие установки."""
+    n = nc(path)
+    if protected(path) or not os.path.isabs(path) or nc(os.path.realpath(path)) != n:
+        return True
+    if norm(os.path.basename(path)) in storage.BASE_NAMES | BLOCK | MV_HOLDERS:
+        return True
+    if any(storage.inside(r, n) for r in data_roots() + [str(STATE.parent), a["path"], mv_home(a), sys.executable, __file__]):
+        return True
+    if storage.inside(n, a["path"]) or storage.inside(n, mv_home(a)):
+        return True
+    if not data_target(path) and adobe_family(a) in ADOBE_APPS and norm(os.path.basename(path)) in (
+            adobe_family(a), "adobe" + adobe_family(a)):
+        return True
+    if data_target(path) and data_key(mv_home(a)) not in n.split(os.sep) and not any(
+            matching_link(link, path) for link in profile_paths(app_family(a))):
+        return True
+    if n.split(os.sep)[1] in ("windows", "system volume information", "$recycle.bin", "recovery", "boot", "efi"):
+        return True
+    if storage.inside(n, os.path.dirname(os.environ["USERPROFILE"])) and not storage.inside(n, os.environ["USERPROFILE"]):
+        return True
+    if any(x in n.split(os.sep) for x in ("windowsapps", "packages", "common files", "driverstore", "winsxs", "installer", "package cache")):
+        return True
+    if any(storage.inside(n, os.path.join(base, "Microsoft", "Windows")) for base in (L, R, os.environ["ProgramData"])):
+        return True
+    if any(storage.inside(n, os.path.join(base, "Adobe", common)) for base in data_roots()
+           for common in ("Common", "OOBE", "SLStore", "SLCache", "Adobe Desktop Common", "Adobe Creative Cloud")):
+        return True
+    others = list(APPS.values())
+    if MVS:
+        others += list(MVS.apps.values())
+    for item in others:
+        other = item.get("path") or item.get("location")
+        if not other or item["id"] in (a.get("reg"), a["id"]) or nc(other) in (nc(mv_home(a)), nc(a["path"])):
+            continue
+        if storage.inside(other, n) or storage.inside(n, other):
+            return True
+    return False
+
+
+MOVE_MODES = ("normal", "full", "maximum")
+
+
+def adobe_root():
+    return Path(os.environ["ProgramFiles"]) / "Adobe"
+
+
+def cloud_home(a):
+    return nc(mv_home(a)) == nc(str(adobe_root() / "Adobe Creative Cloud"))
+
+
+def cloud_parts(a, drive, moved):
+    # Only known application folders and plug-in locations. Never move a whole
+    # vendor directory, installer, licensing store or Windows service tree.
+    root = adobe_root()
+    if not cloud_home(a):
+        return [], []
+    target = os.path.join(drive["target"], "Adobe")
+    if _is_link(root) or nc(os.path.realpath(root)) != nc(str(root)):
+        raise OSError(str(root))
+    allowed = []
+    blocked = []
+    for path in root.iterdir():
+        if not path.is_dir() or nc(str(path)) == nc(mv_home(a)):
+            continue
+        if path.name.casefold()=="common":
+            allowed.append((path, "Common", "plugins"))
+            continue
+        family = norm(re.sub(r"(?i)^adobe\s+|\s+(?:19|20)\d\d(?:\.\d+)*$", "", path.name))
+        if (family in ADOBE_APPS | {"creativecloudexperience","premiere","acrobatdc","acrobat"}
+                and (mv_exes(str(path)) or mv_deep_exes(str(path)))):
+            allowed.append((path,path.name,"application"))
+        else:
+            blocked.append(str(path))
+    common = root.parent / "Common Files" / "Adobe"
+    plugins = common / "Plug-ins"
+    if plugins.is_dir():
+        allowed.append((plugins,"Shared Plug-ins","plugins"))
+    x86 = None
+    if nc(str(root)) == nc(os.path.join(os.environ["ProgramFiles"],"Adobe")):
+        x86 = Path(os.environ.get("ProgramFiles(x86)",str(root.parent)))
+    if x86 and nc(str(x86)) != nc(str(root.parent)):
+        for name in ("Adobe Creative Cloud","Adobe Sync"):
+            path = x86 / "Adobe" / name
+            if path.is_dir():
+                allowed.append((path,name+" (x86)","application"))
+    for base,suffix in ((root.parent,""),(x86," (x86)")):
+        if not base or (suffix and nc(str(base))==nc(str(root.parent))):
+            continue
+        shared = base / "Common Files" / "Adobe"
+        for relative in ("CEP/Extensions","UXP/Plugins","Plug-ins"):
+            if not suffix and relative=="Plug-ins":
+                continue
+            path = shared / relative
+            if path.is_dir():
+                allowed.append((path,relative.replace("/"," ")+suffix,"plugins"))
+    for name in ("Adobe Desktop Common","Adobe OS Extension","OOBE","SLCache","SLStore","Keyfiles"):
+        if (common/name).is_dir():
+            blocked.append(str(common/name))
+    plans = []
+    for path, name, kind in sorted(allowed,key=lambda t:t[1].casefold()):
+        link = str(path)
+        src = moved.get(nc(link),link)
+        if src[:2].upper()==drive["letter"]:
+            continue
+        try:
+            if nc(src)==nc(link) and _is_link(link):
+                raise OSError(link)
+            if any(storage.inside(k,src) for k in moved):
+                raise OSError(link)
+            part = mv_part(src,link,target,drive["letter"],name)
+            part.update(identity=mv_identity(src), recommended=True, suite=kind)
+            plans.append(part)
+        except OSError:
+            blocked.append(link)
+    return plans, blocked
+
+
+def mv_candidates(a, drive, mode="normal"):
+    home = mv_home(a)
+    uid = data_key(home)
+    roots = data_roots()
+    paths = storage.discover(mv_matcher(a), roots, {os.path.dirname(home), os.path.dirname(a["path"])})
+    family = app_family(a)
+    if family:
+        paths.extend(profile_paths(family))
+    if mode == "maximum":
+        # Ищем также нестандартные хранилища. Совпадения требуют ручного выбора.
+        extra_roots = [os.path.join(os.environ["USERPROFILE"], p) for p in
+                       (".local\\share", ".local\\state", ".local\\cache", "AppData\\Local\\Caches",
+                        "AppData\\Roaming\\Caches", "OneDrive\\Documents", "Documents\\My Games")]
+        paths.extend(storage.discover(mv_matcher(a), extra_roots, []))
+    shared = []
+    if (adobe := adobe_family(a)) in ADOBE_APPS:
+        # В общих ветках Adobe забираем только папку соответствующей версии.
+        for base in roots:
+            common = os.path.join(base, "Adobe", "Common")
+            if os.path.isdir(common):
+                shared.append(common)
+        for p, fam, token in adobe_folders([os.path.join(r, "Adobe") for r in roots]):
+            if fam == adobe and adobe_match(token, a) and os.path.isdir(p):
+                paths.append(p)
+        paths = [p for p in paths if norm(os.path.basename(p)) not in (adobe, "adobe" + adobe)]
+    moved = {nc(k): v for k, v in mv_moved().items()}
+    for link, dest in moved.items():
+        if data_target(dest) and uid in nc(dest).split(os.sep):
+            paths.append(link)
+    paths.extend(MV_MORE.get(uid, {}).values())
+    target = os.path.join(drive["target"], ".Yaytsechist", uid)
+    plans, blocked = [], {}
+    for p in shared:
+        blocked[nc(p)] = p
+    for link in sorted({nc(p): p for p in paths}.values(), key=lambda p: (len(p), nc(p))):
+        src = moved.get(nc(link), link)
+        if nc(link) in (nc(home), nc(a["path"])) or not os.path.isdir(src) or src[:2].upper() == drive["letter"]:
+            continue
+        if any(storage.inside(src, q["src"]) or storage.inside(link, q["link"]) for q in plans):
+            continue
+        if (mv_shared(a, src) or (nc(src) != nc(link) and not data_target(src))
+                or any(storage.inside(k, src) for k in moved)):
+            blocked[nc(src)] = src
+            continue
+        try:
+            part = mv_part(src, link, target, drive["letter"], data_key(link) + "-" + os.path.basename(link)[:60])
+            part["identity"] = mv_identity(src)
+            part["recommended"] = (nc(link) in {nc(p) for p in profile_paths(family)}
+                                   or (data_target(src) and uid in nc(src).split(os.sep))
+                                   or (nc(os.path.dirname(link)) in {nc(L), nc(R)}
+                                       and norm(os.path.basename(link)) == norm(os.path.basename(home))
+                                       and len(norm(os.path.basename(home))) >= 4))
+            plans.append(part)
+        except OSError:
+            blocked[nc(src)] = src
+    if mode == "maximum" and cloud_home(a):
+        related, excluded = cloud_parts(a, drive, moved)
+        for part in related:
+            blocked.pop(nc(part["src"]),None)
+            plans = [p for p in plans if not storage.inside(p["src"],part["src"]) and not storage.inside(part["src"],p["src"])]
+            plans.append(part)
+        blocked.update({nc(p):p for p in excluded})
+        blocked = {k:v for k,v in blocked.items() if not any(nc(q["link"])==k for q in related)}
+    return plans, list(blocked.values())
+
+
+def mv_plan(a, letter, include_data=False, expected=None, mode="maximum"):
+    """Программа и отмеченные пользователем папки. Пути из интерфейса только фильтруют повторно найденные варианты."""
     letter = letter.upper()[:2]
-    if not a:
+    if mode not in MOVE_MODES:
+        return {"error": tr("Неизвестный режим переноса", "Unknown move mode")}
+    if not a or not os.path.isdir(a["path"]):
         return {"error": tr("Программа не найдена, обнови список", "Program not found, refresh the list")}
     d = next((x for x in mv_drives() if x["letter"] == letter), None)
-    src, home = a["path"], a["home"]
-    link = home or src
-    if not d:
-        return {"error": tr(f"Диск {letter} не найден", f"Drive {letter} not found")}
-    if src[:2].upper() == letter:
-        return {"error": tr(f"Программа уже на диске {letter}", f"The program is already on {letter}")}
-    if not os.path.isdir(src) or _is_link(src):
-        return {"error": tr("Папки программы уже нет, обнови список", "The program folder is gone, refresh the list")}
-    back = bool(home) and home[:2].upper() == letter
-    if back:
-        dest = home
-        if os.path.lexists(home) and not _is_link(home):
-            return {"error": tr(f"На старом месте уже есть папка: {home}", f"There is already a folder at the old location: {home}")}
-    else:
-        if nc(d["target"]) == nc(W) or nc(d["target"]).startswith(nc(W) + os.sep):
-            return {"error": tr("В папку Windows переносить нельзя", "You can't move programs into the Windows folder")}
-        dest = mv_free_name(os.path.join(d["target"], os.path.basename(link)))
-        fs = vol_info(link[:3])[1].upper()
-        if fs not in ("NTFS", "REFS"):
-            return {"error": tr(f"На диске {link[:2]} ({fs or '?'}) нельзя оставить ссылку на новую папку, нужен NTFS",
-                                f"Drive {link[:2]} ({fs or '?'}) can't hold a link to the new folder, NTFS is required")}
-    if nc(dest).startswith(nc(src) + os.sep) or nc(src).startswith(nc(dest) + os.sep):
-        return {"error": tr("Папка назначения внутри папки программы", "The destination is inside the program folder")}
-    if a["size"] is None:
-        a["size"] = mv_measure(src)[0]
-    if a["size"] + 256 * 2 ** 20 > d["free"]:
-        return {"error": tr(f"На диске {letter} не хватает места: нужно {hsize(a['size'])}, свободно {hsize(d['free'])}",
-                            f"Not enough space on {letter}: {hsize(a['size'])} needed, {hsize(d['free'])} free")}
-    busy = sorted({os.path.basename(p) for _, p in mv_busy([src, link])}, key=str.casefold)
-    return {"ok": True, "src": src, "link": link, "dest": dest, "back": back, "size": a["size"], "free": d["free"], "busy": busy,
-            "to": letter, "from": src[:2].upper(), "slow": bool(is_hdd(letter)) and not is_hdd(src[:2].upper())}
+    if not d or d["fs"].upper() not in ("NTFS", "REFS"):
+        return {"error": tr("Нужен доступный диск NTFS или ReFS", "An available NTFS or ReFS drive is required")}
+    src, link = a["path"], mv_home(a)
+    if not a.get("reg") and not mv_exes(src) and any(old_versions.INSTALLER.search(f.name) for f in Path(src).glob("*.exe")):
+        return {"error":tr("Проверь установщики в разделе «Очистка диска» → «Старые версии»",
+                           "Review installers in Disk cleanup → Old versions")}
+    data_only = src[:2].upper() == letter
+    try:
+        if data_only:
+            check_driver_folder(src)
+        target = os.path.join(d["target"],"Adobe") if cloud_home(a) else d["target"]
+        main = None if data_only else mv_part(src, link, target, letter, os.path.basename(link))
+        extras, blocked = mv_candidates(a, d, mode)
+        refresh = data_only and mode != "normal" and nc(link) != nc(src) and matching_link(link, src) and any(
+            nc(k) == nc(link) and nc(v) == nc(src) for k, v in mv_records().items())
+    except (ValueError, OSError) as e:
+        return {"error": str(e)}
+    selected = extras if include_data or data_only else []
+    if mode != "normal" and expected is None:
+        selected = [p for p in extras if p["recommended"]]
+    if expected is not None:
+        selected = [p for p in selected if [p["src"], p["dest"]] in expected]
+    parts = ([main] if main else []) + selected
+    size = sum(p["size"] for p in parts)
+    if parts and size + 256 * 2 ** 20 > d["free"] and (expected is not None or not data_only and not selected):
+        return {"error": tr(f"На диске {letter} не хватает места. Нужно {hsize(size)} и запас 256 МБ, свободно {hsize(d['free'])}",
+                            f"Not enough space on {letter}. Need {hsize(size)} plus 256 MB, {hsize(d['free'])} free")}
+    for i, p in enumerate(parts):
+        for other in parts[:i]:
+            if any(storage.inside(x, y) or storage.inside(y, x) for x in (p["src"], p["link"], p["dest"])
+                   for y in (other["src"], other["link"], other["dest"])):
+                return {"error": tr("Папки переноса пересекаются", "Overlapping move paths")}
+    locked_paths = [src,link] + [path for p in selected for path in (p["src"],p["link"])]
+    busy = sorted({os.path.basename(p) for _, p in mv_busy(locked_paths)}, key=str.casefold)
+    warning = ""
+    if cloud_home(a):
+        warning = tr("Общие плагины могут использоваться другими приложениями. Закрой приложения Adobe. Службы и лицензии останутся на месте. После переноса проверь плагины в Premiere.",
+                     "Close Adobe apps. Services and licensing stay in place. Check shared plug-ins in Premiere after moving.")
+    if main and not main["back"]:
+        preferred = os.path.join(d["target"], os.path.basename(link))
+        if nc(preferred) != nc(main["dest"]) and _is_link(preferred):
+            warning = tr("Путь уже занят ссылкой. Она останется без изменений. Проверь новый путь назначения. ",
+                         "A link already occupies this path. It will be left intact. Check the new destination. ") + preferred
+    return {**(parts[0] if parts else {}), "ok": True, "mode": mode, "refresh": refresh,
+            "warning": warning, "parts": parts, "extras": extras, "dataOnly": data_only,
+            "size": size, "free": d["free"], "busy": busy, "blocked": blocked, "to": letter,
+            "from": (parts[0]["src"] if parts else src)[:2].upper(),
+            "slow": bool(is_hdd(letter)) and not is_hdd(src[:2].upper())}
+
+
+def audit_roots(parts):
+    return sorted({p["src"][:3].upper() for p in parts})
+
+
+def mv_audit(job, a):
+    plan = job.plan
+    roots = audit_roots(plan["parts"])
+    if plan.get("mode") == "maximum" or plan.get("refresh"):
+        roots = sorted(set(roots + audit_roots([{"src": p} for p in job.result.get("links", [])])))
+    known = {p["src"]: "data" for p in plan["extras"]}
+    known.update({p: "shared" for p in plan["blocked"]})
+    known.update({p: "backup" for p in job.result["left"].splitlines() if os.path.isdir(p)})
+    adjacent = {os.path.dirname(p["src"]) for p in plan["parts"]}
+    report = storage.audit(roots, mv_matcher(job.item), known, job, adjacent)
+    report["roots"] = roots
+    report["links"] = job.result.get("links", [p["link"] for p in plan["parts"] if nc(p["link"]) != nc(p["dest"])])
+    # Совпадения вне стандартных мест требуют ручного выбора в новом плане.
+    more = MV_MORE.setdefault(data_key(mv_home(a)), {})
+    for row in report["items"]:
+        p = row["path"]
+        if not row["folder"] and p.lower().endswith(".lnk"):
+            row["kind"] = "shortcut"
+        if row["folder"] and row["kind"] == "possible":
+            if mv_shared(a, p):
+                row["kind"] = "shared"
+            else:
+                more[nc(p)] = p
+    return report
+
+
+def install_roots():
+    return dict.fromkeys(p for p in (os.environ["ProgramFiles"], os.environ.get("ProgramFiles(x86)"),
+                                     os.path.join(L, "Programs"), L) if p and os.path.isdir(p))
+
+
+def install_plan(base, folder, letter):
+    """Только новый путь приложения, без подмены общих Windows-каталогов и существующих установок."""
+    drive = next((d for d in mv_drives() if d["letter"] == letter), None)
+    if base not in install_roots() or not drive or base[:2].upper() == letter or drive["fs"].upper() not in ("NTFS", "REFS"):
+        raise ValueError(tr("Выбери другой диск NTFS или ReFS", "Choose another NTFS or ReFS drive"))
+    parts = folder.strip().replace("/", os.sep).split(os.sep)
+    if (len(parts) > 2 or norm(folder) == "adobe" or any(not re.fullmatch(r"[\w ()+.-]{1,90}", n) or n.strip(" .") != n or
+            Path(n).is_reserved() or norm(n) in BLOCK | MV_SKIP | MV_ROOT_SKIP | MV_HOLDERS | {"windowsapps", "system32", "packages", "temp"}
+            for n in parts)):
+        raise ValueError(tr("Укажи папку программы или Издатель\\Программа", "Enter an application folder or Publisher\\App"))
+    link = os.path.join(base, *parts)
+    dest = os.path.join(drive["target"], *parts)
+    for path in (link, dest):
+        parent = os.path.dirname(path)
+        if os.path.lexists(lp(path)) or protected(path) or nc(os.path.realpath(parent)) != nc(parent) or len(path) >= 240:
+            raise OSError(tr("Путь занят или недоступен ", "Path already exists or is unavailable ") + path)
+    if nc(dest)[:2] != letter.lower() or not os.path.isabs(dest) or nc(link) in {nc(k) for k in mv_records()}:
+        raise OSError(tr("Проверь путь и историю переносов", "Check the path and move history"))
+    return {"link": link, "dest": dest}
+
+
+PREPARED = {}
+
+
+def undo_prepare(link):
+    with MOVE_LOCK:
+        receipt = PREPARED.get(nc(link))
+        if not receipt:
+            raise OSError(tr("Нет записи о подготовке", "No pending installation"))
+        dest, identity = receipt
+        if not matching_link(link, dest) or not mv_owns(dest, identity) or os.listdir(lp(dest)) or named_streams(lp(dest)):
+            raise OSError(tr("Папка изменилась или уже содержит файлы", "Folder changed or already contains files"))
+        os.rmdir(link)
+        try:
+            os.rmdir(lp(dest))
+        except OSError:
+            publish_junction(dest, link)
+            raise
+        mv_record(link, link)
+        PREPARED.pop(nc(link))
+
+
+def prepare_install(base, folder, letter, expected):
+    with MOVE_LOCK:
+        plan = install_plan(base, folder, letter)
+        if plan != expected or MOVE_JOURNAL.exists():
+            raise OSError(tr("Проверь пути ещё раз", "Review paths again"))
+        link, dest = plan["link"], plan["dest"]
+        for path in (link, dest):
+            os.makedirs(lp(os.path.dirname(path)), exist_ok=True)
+        mv_mkdir(base, dest)
+        try:
+            publish_junction(dest, link)
+            if not matching_link(link, dest):
+                raise OSError(link)
+            identity = mv_identity(dest)
+            mv_record(link, dest)
+            PREPARED[nc(link)] = (dest, identity)
+        except Exception:
+            if matching_link(link, dest):
+                os.rmdir(link)
+            os.rmdir(lp(dest))  # только пустой каталог
+            raise
+        return plan
 
 
 class MvJob:
     def __init__(self, item, plan):
         self.item, self.plan, self.phase, self.total, self.copied, self.base = item, plan, "prepare", 0, 0, 0
         self.file, self.error, self.cancel, self.result = "", "", False, None
+        self.scanned = 0
+
+
+class SecurityAttributes(ctypes.Structure):
+    _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+
+
+advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+advapi.GetFileSecurityW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+advapi.SetSecurityDescriptorControl.argtypes = (ctypes.c_void_p, wintypes.WORD, wintypes.WORD)
+k32e.CreateDirectoryW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes))
+
+
+def mv_mkdir(src, dst):
+    """Создать корень с исходной DACL, не открывая профиль всем пользователям диска назначения."""
+    needed = wintypes.DWORD()
+    advapi.GetFileSecurityW(lp(src), 4, None, 0, byref(needed))  # DACL_SECURITY_INFORMATION
+    if not needed.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    sd = ctypes.create_string_buffer(needed.value)
+    if not advapi.GetFileSecurityW(lp(src), 4, sd, len(sd), byref(needed)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not advapi.SetSecurityDescriptorControl(sd, 0x1000, 0x1000):  # SE_DACL_PROTECTED
+        raise ctypes.WinError(ctypes.get_last_error())
+    sa = SecurityAttributes(sizeof(SecurityAttributes), ctypes.addressof(sd), False)
+    if not k32e.CreateDirectoryW(lp(dst), byref(sa)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+class StreamInfo(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_longlong), ("name", wintypes.WCHAR * (260 + 36))]
+
+
+k32e.FindFirstStreamW.restype = wintypes.HANDLE
+k32e.FindFirstStreamW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(StreamInfo), wintypes.DWORD)
+k32e.FindNextStreamW.argtypes = (wintypes.HANDLE, ctypes.POINTER(StreamInfo))
+k32e.FindClose.argtypes = (wintypes.HANDLE,)
+
+
+def named_streams(path):
+    info, streams = StreamInfo(), {}
+    h = k32e.FindFirstStreamW(path, 0, byref(info), 0)
+    if h == wintypes.HANDLE(-1).value:
+        err = ctypes.get_last_error()
+        if err == 38:  # ERROR_HANDLE_EOF, обычная папка
+            return streams
+        raise ctypes.WinError(err, f"{ctypes.FormatError(err).strip()} {path}")
+    try:
+        while True:
+            if info.name != "::$DATA":
+                streams[info.name] = info.size
+            if not k32e.FindNextStreamW(h, byref(info)):
+                err = ctypes.get_last_error()
+                if err != 38:
+                    raise ctypes.WinError(err)
+                return streams
+    finally:
+        k32e.FindClose(h)
+
+
+def mv_compare(job, left, right, directory=False):
+    streams = named_streams(left)
+    if streams != named_streams(right):
+        raise OSError(tr("Потоки данных различаются ", "Data streams differ ") + left)
+    if not directory:
+        streams[""] = 0
+    for name in streams:
+        job.file = left + name
+        with open(left + name, "rb") as f, open(right + name, "rb") as g:
+            while True:
+                if job.cancel:
+                    raise MoveCancelled
+                chunk = f.read(2 ** 20)
+                if chunk != g.read(2 ** 20):
+                    raise OSError(tr("Содержимое файла отличается ", "File contents differ ") + job.file)
+                if not chunk:
+                    break
+
+
+def mv_verify(job, src, dst):
+    """Сравнить состав папок и содержимое каждого обычного файла, не переходя по ссылкам."""
+    stack = [(lp(src), lp(dst))]
+    while stack:
+        left, right = stack.pop()
+        mv_compare(job, left, right, directory=True)
+        if set(os.listdir(left)) != set(os.listdir(right)):
+            raise OSError(tr("Состав папок различается ", "Folder contents differ ") + left)
+        with os.scandir(left) as entries:
+            for e in entries:
+                if job.cancel:
+                    raise MoveCancelled
+                p, q = e.path, os.path.join(right, e.name)
+                a, b = e.stat(follow_symlinks=False), os.lstat(q)
+                flags = stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT
+                if (a.st_file_attributes ^ b.st_file_attributes) & flags:
+                    raise OSError(tr("Тип объекта изменился ", "Item type changed ") + p)
+                if a.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    if os.readlink(p) != os.readlink(q) or a.st_reparse_tag != b.st_reparse_tag:
+                        raise OSError(tr("Ссылки различаются ", "Links differ ") + p)
+                elif a.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+                    stack.append((p, q))
+                else:
+                    mv_compare(job, p, q)
 
 
 def mv_copy(job, src, dst):
@@ -2061,7 +2774,6 @@ def mv_copy(job, src, dst):
         return 1 if job.cancel else 0  # PROGRESS_CANCEL / PROGRESS_CONTINUE
 
     cb = COPY_PROGRESS(progress)
-    os.mkdir(lp(dst))
     dirs, stack = [(src, dst)], [(src, dst)]
     while stack:
         s, d = stack.pop()
@@ -2075,13 +2787,15 @@ def mv_copy(job, src, dst):
                 _winapi.CreateJunction(mv_readlink(e.path), dp)
             elif e.is_symlink():
                 os.symlink(os.readlink(e.path), dp, target_is_directory=e.is_dir())
+            elif e.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError(tr("Неизвестный тип ссылки ", "Unsupported reparse point ") + sp)
             elif e.is_dir(follow_symlinks=False):
                 os.mkdir(lp(dp))
                 stack.append((sp, dp))
                 dirs.append((sp, dp))
             else:
                 job.file = sp
-                if not k32e.CopyFileExW(lp(sp), lp(dp), cb, None, None, 0):
+                if not k32e.CopyFileExW(lp(sp), lp(dp), cb, None, None, 1):  # FAIL_IF_EXISTS
                     err = ctypes.get_last_error()
                     if job.cancel or err == 1235:  # ERROR_REQUEST_ABORTED
                         raise MoveCancelled
@@ -2089,6 +2803,13 @@ def mv_copy(job, src, dst):
                 job.base += e.stat(follow_symlinks=False).st_size
                 job.copied = job.base
     for s, d in reversed(dirs):  # папкам — их скрытость и даты, когда внутри уже всё записано
+        # CopyFileExW копирует потоки файлов. У самих папок они переносятся отдельно.
+        for name in named_streams(lp(s)):
+            with open(lp(s) + name, "rb") as src_stream, open(lp(d) + name, "xb") as dst_stream:
+                while chunk := src_stream.read(2 ** 20):
+                    if job.cancel:
+                        raise MoveCancelled
+                    dst_stream.write(chunk)
         attrs = k32e.GetFileAttributesW(lp(s))
         if attrs != 0xFFFFFFFF and attrs & 7:
             k32e.SetFileAttributesW(lp(d), attrs & 7)
@@ -2099,95 +2820,199 @@ def mv_copy(job, src, dst):
             pass
 
 
+def mv_identity(path):
+    """Имя может быть повторно занято другой папкой. Проверяем том и файловый идентификатор."""
+    if nc(os.path.realpath(path)) != nc(path) or protected(path):
+        raise OSError(tr("Небезопасный путь ", "Unsafe path ") + path)
+    st = os.stat(lp(path), follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode) or not st.st_ino or st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError(path)
+    return [st.st_dev, st.st_ino]
+
+
+def mv_owns(path, identity):
+    try:
+        return bool(identity) and mv_identity(path) == identity
+    except OSError:
+        return False
+
+
+def mv_undo_part(p):
+    src, tmp, link, dest, stage = (p[k] for k in ("src", "tmp", "link", "dest", "stage"))
+    if not mv_owns(src, p["original"]):
+        if not mv_owns(tmp, p["original"]):
+            raise OSError(tmp)
+        if matching_link(link, dest) and mv_owns(dest, p.get("copy")):
+            os.rmdir(link)
+        if nc(link) == nc(dest) and mv_owns(dest, p.get("copy")):
+            os.rename(lp(dest), lp(stage))
+        os.rename(lp(tmp), lp(src))
+    if nc(link) != nc(src) and not matching_link(link, src):
+        if os.path.lexists(link):
+            raise OSError(link)
+        publish_junction(src, link)
+    for path in (stage, dest):
+        if mv_owns(path, p.get("copy")) and not wipe(lp(path)):
+            raise OSError(path)
+
+
 def mv_rollback(j):
-    """Вернуть как было: недокопированное удалить, исходную папку назвать обратно, ссылку — как была."""
-    src, tmp, link, dest = j["src"], j["tmp"], j["link"], j["dest"]
-    if not os.path.isdir(lp(tmp)):
+    errors = []
+    for p in reversed(j["parts"]):
+        try:
+            mv_undo_part(p)
+        except OSError as e:
+            errors.append(f"{p['tmp']} — {e}")
+    if errors:
+        raise OSError("\n".join(errors))
+
+
+def mv_published(p):
+    return mv_owns(p["dest"], p.get("copy")) and (
+        nc(p["dest"]) == nc(p["link"]) or matching_link(p["link"], p["dest"]))
+
+
+def mv_empty_container(src, link):
+    """Только опустевшие каталоги Яйцечиста. Не удаляем содержимое и потоки."""
+    folder = Path(src)
+    parent = folder.parent
+    if (parent.parent.name != ".Yaytsechist" or not re.fullmatch("[0-9a-f]{16}", parent.name)
+            or not folder.name.startswith(data_key(link) + "-")):
         return
-    if os.path.lexists(lp(dest)) and not _is_link(dest):
-        wipe(lp(dest))
-    if _is_link(link):
-        os.rmdir(link)  # rmdir у junction убирает только саму ссылку
-    os.rename(lp(tmp), lp(src))
-    if nc(link) != nc(src) and not os.path.lexists(link):
-        _winapi.CreateJunction(src, link)
+    for path in (parent, parent.parent):
+        try:
+            if nc(os.path.realpath(path)) != nc(str(path)) or named_streams(lp(str(path))):
+                return
+            os.rmdir(path)
+        except OSError:
+            return
+
+
+def mv_finish(j, record):
+    """Сначала подтвердить все новые папки и сохранить историю. Только затем удалять исходники."""
+    for p in j["parts"]:
+        if not mv_published(p):
+            raise OSError(p["dest"])
+    if record:
+        for p in j["parts"]:
+            mv_record(p["link"], p["dest"])
+    left = []
+    for p in j["parts"]:
+        tmp = p["tmp"]
+        if os.path.lexists(lp(tmp)) and (not mv_owns(tmp, p["original"]) or not wipe(lp(tmp))):
+            left.append(tmp)
+        elif nc(p["src"]) != nc(p["link"]):
+            mv_empty_container(p["src"], p["link"])
+    if record and not left:
+        MOVE_JOURNAL.unlink(missing_ok=True)
+    return left
 
 
 def mv_recover():
-    try:
-        j = json.loads(MOVE_JOURNAL.read_text("utf-8"))
-    except (OSError, ValueError):
+    if not MOVE_JOURNAL.exists():
         return
-    try:
-        if j.get("stage") == "clean":
-            wipe(lp(j["tmp"]))
-        else:
-            mv_rollback(j)
-    except OSError:
-        pass
-    MOVE_JOURNAL.unlink(missing_ok=True)
+    j = json.loads(MOVE_JOURNAL.read_text("utf-8"))
+    if j.get("version") != 2 or not j.get("parts"):
+        # У старого журнала нет идентификаторов. Не стираем предположительно чужую папку.
+        raise OSError(tr("Проверь незавершённый перенос в ", "Review the unfinished move in ") + str(MOVE_JOURNAL))
+    for p in j["parts"]:
+        if not p["tmp"].startswith(p["src"] + MOVING) or not p["stage"].startswith(p["dest"] + MOVING):
+            raise OSError(str(MOVE_JOURNAL))
+    if j["phase"] == "clean":
+        if left := mv_finish(j, True):
+            raise OSError(tr("Остались старые копии ", "Old copies remain ") + ", ".join(left))
+    elif j["phase"] == "copy":
+        mv_rollback(j)
+        MOVE_JOURNAL.unlink(missing_ok=True)
+    else:
+        raise OSError(str(MOVE_JOURNAL))
 
 
 def mv_run(job, record=True):
-    """1) исходную папку переименовать — если её держит хоть одна программа, Windows не даст, и мы ничего не тронем;
-    2) скопировать на новое место и сверить; 3) на старом месте junction; 4) старую копию удалить.
-    Любая ошибка или отмена до шага 4 возвращает всё как было. record=False — без журнала и списка переносов (самопроверка)."""
-    p = job.plan
-    src, link, dest = p["src"], p["link"], p["dest"]
-    j = {"src": src, "tmp": mv_free_name(src + MOVING), "link": link, "dest": dest, "stage": "copy"}
+    """Один журнал для установки и всех выбранных каталогов данных. До фиксации можно вернуть все оригиналы."""
+    plan = job.plan
+    parts = [dict(p) for p in plan.get("parts", [plan])]
+    j = {"version": 2, "phase": "copy", "parts": parts}
 
     def journal():
         if record:
-            MOVE_JOURNAL.parent.mkdir(parents=True, exist_ok=True)
-            MOVE_JOURNAL.write_text(json.dumps(j, ensure_ascii=False), "utf-8")
+            atomic_json(MOVE_JOURNAL, j)
 
     try:
-        before = mv_measure(src)
-        job.total = before[0]
-        os.rename(lp(src), lp(j["tmp"]))
-    except OSError as e:
-        job.error = tr("Папку держит другая программа или служба. Закрой её и попробуй ещё раз",
-                       "Another program or service is using the folder. Close it and try again") if isinstance(e, PermissionError) else str(e)
-        job.phase = "error"
-        return
-    journal()
-    try:
-        if _is_link(link) and nc(link) == nc(dest):
-            os.rmdir(link)  # возвращаемся на старое место: ссылка там больше не нужна
-        os.makedirs(lp(os.path.dirname(dest)), exist_ok=True)
-        job.phase = "copy"
-        mv_copy(job, j["tmp"], dest)
-        job.phase = "verify"
-        if mv_measure(dest) != before:
-            raise OSError(tr("копия не совпала с оригиналом", "the copy does not match the original"))
-        if nc(dest) != nc(link):
-            job.phase = "link"
-            if _is_link(link):
-                os.rmdir(link)
-            _winapi.CreateJunction(dest, link)
+        if record and MOVE_JOURNAL.exists():
+            raise OSError(tr("Проверь незавершённый перенос ", "Review unfinished move ") + str(MOVE_JOURNAL))
+        for p in parts:
+            src, dest, link = p["src"], p["dest"], p["link"]
+            check_driver_folder(src)
+            if nc(src) != nc(link) and not matching_link(link, src):
+                raise OSError(link)
+            if nc(dest) != nc(link) and os.path.lexists(lp(dest)):
+                raise FileExistsError(dest)
+            if nc(os.path.realpath(os.path.dirname(dest))) != nc(os.path.dirname(dest)):
+                raise OSError(dest)
+            p.update(tmp=mv_free_name(src + MOVING), stage=mv_free_name(dest + MOVING), original=mv_identity(src))
+            if p.get("identity", p["original"]) != p["original"]:
+                raise OSError(src)
+            job.total += p["size"] if "size" in p else mv_measure(src)[0]
+        journal()  # до первого переименования
     except Exception as e:
-        cancelled = isinstance(e, MoveCancelled)
+        job.error, job.phase = str(e), "error"
+        return
+    try:
+        for p in parts:
+            if job.cancel:
+                raise MoveCancelled
+            if not mv_owns(p["src"], p["original"]):
+                raise OSError(p["src"])
+            os.rename(lp(p["src"]), lp(p["tmp"]))
+        for p in parts:
+            job.phase = "copy"
+            os.makedirs(lp(os.path.dirname(p["dest"])), exist_ok=True)
+            mv_mkdir(p["tmp"], p["stage"])
+            p["copy"] = mv_identity(p["stage"])
+            journal()
+            mv_copy(job, p["tmp"], p["stage"])
+            job.phase = "verify"
+            mv_verify(job, p["tmp"], p["stage"])
+        if job.cancel:
+            raise MoveCancelled
+        job.phase = "link"
+        for p in parts:
+            link, dest = p["link"], p["dest"]
+            if nc(link) != nc(p["src"]):
+                if not matching_link(link, p["src"]):
+                    raise OSError(link)
+                os.rmdir(link)
+            os.rename(lp(p["stage"]), lp(dest))  # Windows не заменит уже занятый путь
+            if nc(dest) != nc(link):
+                publish_junction(dest, link)
+            if not mv_published(p):
+                raise OSError(link)
+        j["phase"] = "clean"
+        journal()
+    except Exception as e:
         job.phase = "rollback"
         try:
             mv_rollback(j)
-            undo = ""
-        except OSError as e2:
-            undo = tr(f" Вернуть сам не смог ({e2}), исходные файлы лежат в {j['tmp']}", f" Could not undo ({e2}), the original files are in {j['tmp']}")
-        if record and not undo:
-            MOVE_JOURNAL.unlink(missing_ok=True)
+            if record:
+                MOVE_JOURNAL.unlink(missing_ok=True)
+        except OSError as err:
+            job.error = tr("Не удалось вернуть все папки. Проверь ", "Incomplete rollback. Check ") + str(err)
+            job.phase = "error"
+            return
+        cancelled = isinstance(e, MoveCancelled)
         job.error = (tr("Перенос отменён, всё осталось как было", "Moving cancelled, nothing has changed") if cancelled
-                     else tr(f"Не получилось: {e}. Всё вернул как было", f"Failed: {e}. Everything was restored")) + undo
+                     else tr(f"Ошибка {e}. Исходные папки восстановлены.", f"Error {e}. Original folders restored."))
         job.phase = "cancelled" if cancelled else "error"
         return
-    if record:
-        mv_record(link, dest)
-        j["stage"] = "clean"
-        journal()
     job.phase = "clean"
-    left = not wipe(lp(j["tmp"]))
-    if record:
-        MOVE_JOURNAL.unlink(missing_ok=True)
-    job.result = {"dest": dest, "home": "" if nc(dest) == nc(link) else link, "left": j["tmp"] if left else ""}
+    try:
+        left = mv_finish(j, record)
+    except (OSError, ValueError) as e:
+        left = [str(e)] + [p["tmp"] for p in parts if os.path.lexists(lp(p["tmp"]))]
+    main = parts[0]
+    job.result = {"dest": main["dest"], "home": "" if nc(main["dest"]) == nc(main["link"]) else main["link"],
+                  "left": "\n".join(left), "folders": [p["dest"] for p in parts]}
     job.phase = "done"
 
 
@@ -2200,13 +3025,131 @@ def mv_forget(app_id, new=None):
     mv_cache_save()
 
 
+def mv_shortcut_roots():
+    return [os.path.join(base, r"Microsoft\Windows\Start Menu\Programs") for base in (R, os.environ["ProgramData"])] + [
+        os.path.join(os.environ[k], "Desktop") for k in ("USERPROFILE", "PUBLIC")]
+
+
+def mv_connections(job, a):
+    old = job.item
+    src, home, target = old["path"], mv_home(old), a["path"]
+    mode = job.plan.get("mode", "normal")
+    result = job.result
+    result.update(mode=mode, links=[], issues=[])
+    uid = data_key(home)
+    links = {p["link"]:p["dest"] for p in job.plan["parts"] if not p["back"]}
+    if mode == "maximum" or job.plan.get("refresh"):
+        for link, dest in mv_records().items():
+            if nc(link) == nc(home) or uid in nc(dest).split(os.sep) and data_target(dest):
+                links[link] = dest
+    result["links"] = list(links)
+    for link, dest in links.items():
+        if not matching_link(link, dest) or not os.path.isdir(dest) or not os.path.samefile(link, dest):
+            result["issues"].append(link)
+    if result["issues"]:
+        return
+    # При возврате и повторном переносе обновляем и ранее изменённые пути.
+    if (mode != "normal" or nc(src) != nc(home)) and (not job.plan["dataOnly"] or job.plan.get("refresh")):
+        sources = [p for p in dict.fromkeys([src, home]) if nc(p) != nc(target)]
+        if sources and (nc(target) == nc(home) or matching_link(home, target)):
+            result["paths"] = move_paths.update(sources, target, mv_shortcut_roots(),
+                STATE.parent / "move-backup" / f"{uid}-{time.time_ns()}.json", atomic_json)
+            result["issues"].extend(result["paths"]["errors"])
+    if mode == "maximum":
+        result["executables"] = len(mv_exes(target) or mv_deep_exes(target) or
+                                    [p for p in Path(target).glob("*.exe") if p.is_file()])
+        if not result["executables"]:
+            result["issues"].append(tr("Не найден исполняемый файл", "Executable not found"))
+        if nc(home) != nc(target):
+            refs = move_paths.dependencies(list(dict.fromkeys([home, src])))
+            result["dependencies"] = refs
+            result["registered"] = bool(a.get("reg") or a.get("uninst") or mv_uninstaller(target))
+            result["portable"] = bool(not refs and not result["registered"] and not result["issues"]
+                                      and not app_family(a) and len(links) == 1 and home in links
+                                      and not job.plan["extras"] and not job.plan["blocked"]
+                                      and not result.get("paths", {}).get("registry"))
+
+
+def mv_portable(job, restore):
+    """Только ссылка последнего проверенного переноса, пути из интерфейса не принимаются."""
+    with MOVE_LOCK:
+        if not job or job is not MVJ or job.phase != "done" or not job.result.get("portable"):
+            raise OSError(tr("Сначала выполни максимальную проверку", "Run the maximum check first"))
+        result = job.result
+        link, dest = result["home"], result["dest"]
+        a = MVS.apps[dest]
+        if restore:
+            if not getattr(job, "detached", None) or not mv_owns(dest, job.detached) or os.path.lexists(link):
+                raise OSError(link)
+            publish_junction(dest, link)
+            mv_record(link, dest)
+            job.detached = None
+        else:
+            if (a.get("reg") or mv_uninstaller(dest) or mv_busy([link, dest])
+                    or not matching_link(link, dest) or mv_moved().get(link) != dest
+                    or move_paths.dependencies([link, dest])
+                    or list(move_paths.registry([link], dest))
+                    or list(move_paths.shortcuts(mv_shortcut_roots(), [link], dest))):
+                raise OSError(tr("Закрой программу и проверь зависимости", "Close the application and check dependencies"))
+            check_driver_folder(dest)
+            job.detached = mv_identity(dest)
+            os.rmdir(link)  # junction only
+            try:
+                mv_record(link, link)
+            except Exception:
+                publish_junction(dest, link)
+                raise
+        a["home"] = link if restore else ""
+        mv_forget(dest, a)
+        return mv_public(a)
+
+
 def mv_job(job):
-    mv_run(job)
-    if job.phase == "done" and MVS:
-        a = MVS.apps.get(job.item["id"], job.item)
-        new = {**a, "id": job.result["dest"], "path": job.result["dest"], "drive": job.result["dest"][:2].upper(), "home": job.result["home"]}
-        mv_forget(a["id"], new)
-        job.result["item"] = mv_public(new)
+    try:
+        if not job.plan["parts"] and job.plan.get("refresh"):
+            job.result = dict(dest=job.item["path"], home=job.item["home"], left="", folders=[job.item["path"]])
+        else:
+            mv_run(job)
+        if job.result:
+            a = MVS.apps.get(job.item["id"], job.item)
+            if not job.plan["dataOnly"]:
+                a = {**a, "id": job.result["dest"], "path": job.result["dest"], "drive": job.result["dest"][:2].upper(),
+                     "home": job.result["home"], "size": job.plan["parts"][0]["size"]}
+                mv_forget(job.item["id"], a)
+            if any(p.get("suite") for p in job.plan["parts"]):
+                for part in job.plan["parts"]:
+                    if not part.get("suite"):
+                        continue
+                    for sibling in list(MVS.apps.values()):
+                        if nc(sibling["path"]) == nc(part["src"]):
+                            mv_forget(sibling["id"], {**sibling, "id":part["dest"], "path":part["dest"],
+                                "drive":part["dest"][:2].upper(), "home":"" if part["back"] else part["link"],
+                                "availability":"ready" if part["back"] else "moved"})
+                MVS.gen += 1
+                job.result["suite"] = True
+            job.phase = "paths"
+            try:
+                mv_connections(job, a)
+            except Exception as e:
+                job.result.setdefault("issues", []).append(str(e))
+            job.phase = "audit"
+            try:
+                job.result["audit"] = mv_audit(job, a)
+            except Exception as e:
+                job.result["auditError"] = str(e)
+            a["availability"] = availability(a)
+            job.result["item"] = mv_public(a)
+            remember("move" if job.plan["parts"] else "check", name=a["name"], path=a["path"],
+                     home=mv_home(a), partial=bool(job.result["issues"] or job.result["left"] or job.result.get("auditError")),
+                     changes=[[p["src"], p["dest"]] for p in job.plan["parts"]],
+                     size=job.plan["size"], backup=job.result.get("paths", {}).get("backup",""))
+            job.phase = "done"
+    except Exception as e:
+        job.error, job.phase = str(e), "error"
+    finally:
+        if job.phase in ("error","cancelled"):
+            remember("move", name=job.item.get("name",""), partial=True, error=job.error)
+        MOVE_LOCK.release()
 
 
 # ---------- драйверы: обновления из Windows Update и старые копии в хранилище драйверов ----------
@@ -2235,17 +3178,17 @@ def ps_utf8(script, on_line=None):
     return p.returncode, "".join(out)
 
 
-WU_SEARCH = "$s=New-Object -ComObject Microsoft.Update.Session;$q=$s.CreateUpdateSearcher();$r=$q.Search(\"IsInstalled=0 and Type='Driver' and IsHidden=0\");"
+WU_SEARCH = "$ErrorActionPreference='Stop';$s=New-Object -ComObject Microsoft.Update.Session;$q=$s.CreateUpdateSearcher();$r=$q.Search(\"IsInstalled=0 and Type='Driver' and IsHidden=0\");"
 
 
 def drv_updates():
     code, out = ps_utf8(WU_SEARCH + "'@@'+(@($r.Updates|%{@{id=$_.Identity.UpdateID;title=$_.Title;cls=$_.DriverClass;maker=$_.DriverManufacturer;"
                                      "model=$_.DriverModel;date=$_.DriverVerDate.ToString('yyyy-MM-dd');size=[int64]$_.MaxDownloadSize}})|ConvertTo-Json -Compress -Depth 3)")
     line = next((l for l in out.splitlines() if l.startswith("@@")), None)
-    if line is None:
+    if code or line is None:
         raise OSError(out.strip().splitlines()[-1] if out.strip() else "Windows Update не ответил")
     data = json.loads(line[2:] or "[]")
-    return data if isinstance(data, list) else [data]
+    return data if isinstance(data, list) else [data] if data else []
 
 
 def drv_install(ids):
@@ -2255,18 +3198,21 @@ def drv_install(ids):
     def on(m):
         n, i = max(1, m["n"]), m["i"] - 1
         if m["step"] == "result":
-            results.append({"title": m["title"], "ok": m["code"] in (2, 3), "reboot": bool(m["reboot"])})
+            results.append({"title": m["title"], "ok": m["code"] == 2, "reboot": bool(m["reboot"])})
         else:
             prog(("Скачиваю: " if m["step"] == "download" else "Устанавливаю: ") + m["title"], m["i"], m["n"],
                  (i + (0.15 if m["step"] == "download" else 0.6)) / n)
 
     ids_ps = ",".join("'" + re.sub(r"[^0-9a-fA-F-]", "", i) + "'" for i in ids)
-    ps_utf8(WU_SEARCH + f"$ids=@({ids_ps});$list=@($r.Updates|?{{$ids -contains $_.Identity.UpdateID}});$n=$list.Count;$i=0;"
+    code,out = ps_utf8(WU_SEARCH + f"$ids=@({ids_ps});$list=@($r.Updates|?{{$ids -contains $_.Identity.UpdateID}});$n=$list.Count;$i=0;"
             "foreach($u in $list){$i++;'@@'+(@{step='download';i=$i;n=$n;title=$u.Title}|ConvertTo-Json -Compress);"
-            "$c=New-Object -ComObject Microsoft.Update.UpdateColl;[void]$c.Add($u);$d=$s.CreateUpdateDownloader();$d.Updates=$c;[void]$d.Download();"
+            "$c=New-Object -ComObject Microsoft.Update.UpdateColl;[void]$c.Add($u);$d=$s.CreateUpdateDownloader();$d.Updates=$c;$dl=$d.Download();if(-not $u.IsDownloaded){throw (\'Download failed: \'+$dl.ResultCode)};"
             "'@@'+(@{step='install';i=$i;n=$n;title=$u.Title}|ConvertTo-Json -Compress);"
             "$in=$s.CreateUpdateInstaller();$in.Updates=$c;$x=$in.Install();"
             "'@@'+(@{step='result';i=$i;n=$n;title=$u.Title;code=[int]$x.ResultCode;reboot=$x.RebootRequired}|ConvertTo-Json -Compress)}", on)
+    if code or len(results)!=len(ids):
+        raise OSError((out.strip().splitlines()[-1][:200] if code and out.strip() else
+                       tr("Список драйверов изменился. Повтори проверку.", "Driver list changed. Check again.")))
     return results
 
 
@@ -2355,13 +3301,17 @@ def migrate_cats(cats):
 
 
 DEFAULTS = {"applied": None, "cats": {c[0]: c[3] for c in CATEGORIES}, "ram_mask": RAM_DEFAULT,
-            "auto_on": False, "auto_pct": 90, "int_on": False, "int_min": 30, "tray_on": False, "lang": "", "ask_delete": True, "menu_on": True, "hook_on": False, "ask_left": False,
-            "move_dirs": {}}
+            "auto_on": False, "auto_pct": 90, "int_on": False, "int_min": 30, "tray_on": False, "lang": "", "ask_delete": True, "menu_on": True, "hook_on": False, "ask_left": True,
+            "move_dirs": {}, "startup": False, "theme": "dark", "version_drives": [], "gpu_notes": {}, "board_sort": "size", "board_reverse": False}
 
 
 def load(fallback=None):
     try:
-        st = {**DEFAULTS, **json.loads(STATE.read_text("utf-8-sig"))}  # -sig: файл мог сохранить блокнот
+        raw = json.loads(STATE.read_text("utf-8-sig"))
+        st = {**DEFAULTS, **raw}
+        st.setdefault("theme", "dark")
+        if "startup" not in raw:
+            st["startup"] = bool(st.get("tray_on"))  # -sig: файл мог сохранить блокнот
         st["cats"] = migrate_cats(st["cats"])
         return st
     except FileNotFoundError:
@@ -2379,7 +3329,7 @@ def save(data):
 
 # ---------- обновление и язык ----------
 
-VERSION = "1.5.0"
+VERSION = "2.2.0"
 REPO, ASSET = "fggtf24-cyber/yaytsechist", "Yaytsechist.exe"
 TITLES = {"ru": "Яйцечист", "en": "Yaytsechist"}
 
@@ -2488,22 +3438,386 @@ def update_apply(info, restart=True):
         os._exit(0)
 
 
+VERSIONS = {}
+VERSION_LOCK = threading.Lock()
+
+
+def version_references():
+    code, out = ps_utf8("Get-Process | ForEach-Object {if($_.Path){$_.Path}}")
+    if code:
+        raise OSError(out[:200])
+    return [nc(p) for p in out.splitlines() if os.path.isabs(p)]
+
+
+def nvidia_cards():
+    class Display(ctypes.Structure):
+        _fields_ = [("cb",wintypes.DWORD),("name",ctypes.c_wchar*32),("description",ctypes.c_wchar*128),
+                   ("flags",wintypes.DWORD),("device",ctypes.c_wchar*128),("key",ctypes.c_wchar*128)]
+    cards = {}
+    for i in range(64):
+        d = Display()
+        d.cb = sizeof(d)
+        if not ctypes.windll.user32.EnumDisplayDevicesW(None,i,byref(d),0):
+            break
+        if "NVIDIA" not in d.description.upper() or not d.key.lower().startswith("\\registry\\machine\\"):
+            continue
+        raw = reg_get("HKLM",d.key[18:],"DriverVersion")
+        if not raw:
+            continue
+        digits = re.sub(r"\D","",str(raw))[-5:]
+        if len(digits)==5:
+            version = digits[:3]+"."+digits[3:]
+            cards[d.description] = dict(name=d.description,version=version)
+    return list(cards.values())
+
+
+def gpu_resets():
+    # A display timeout is evidence of a reset, not a frame-time measurement.
+    code, out = ps_utf8(r"""
+try {
+ $null=Get-WinEvent -ListLog System -ErrorAction Stop
+ $events=@(Get-WinEvent -FilterHashtable @{LogName='System';Id=4101;StartTime=(Get-Date).AddDays(-7)} -ErrorAction Stop |
+ Where-Object {$_.ProviderName -eq 'Display' -and $_.ToXml() -match 'nvlddmkm'})
+ $events.Count
+} catch {if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){0}else{exit 1}}
+""")
+    return int(out.strip()) if not code and out.strip().isdigit() else None
+
+
+def version_scan(state):
+    try:
+        apps = installed()
+        locations = {nc(a["location"]):a for a in apps if a["location"]}
+        roots = state["roots"]
+        known = {nc(p) for p in mv_cache_load(roots)}
+        rows = []
+        for root in roots:
+            if state["cancel"]:
+                return
+            state["current"] = root
+            file = STATE.with_name("versions-"+root[0]+".json")
+            cache = {}
+            if not state["full"]:
+                try:
+                    data = json.loads(file.read_text("utf8"))
+                    if isinstance(data,dict):
+                        cache = data
+                except (ValueError,OSError):
+                    pass
+            rows.extend(old_versions.inventory([root], exe_info, state, locations, known, cache))
+            if not state["cancel"]:
+                try:
+                    current = {nc(row["path"]) for row in rows if row["path"][:3].upper()==root.upper()}
+                    atomic_json(file,{k:v for k,v in cache.items() if k in current})
+                except OSError:
+                    state["cacheError"] = True
+        running = version_references()
+        active = lambda p: any(storage.inside(path, p) for path in running)
+        groups = old_versions.groups(rows, active, state)
+        if state["cancel"]:
+            return
+        state["rows"] = {r["path"]:r for group in groups for r in group["items"]}
+        state["groups"] = groups
+    except Exception as e:
+        state["error"] = str(e)
+    finally:
+        state["busy"] = False
+
+
+def version_metadata_matches(row):
+    info = exe_info(row["path"])
+    return (info.get("CompanyName","")==row["publisher"]
+            and (info.get("ProductVersion") or info.get("FileVersion"))==row["version"]
+            and (not info.get("ProductName") or info["ProductName"]==row["name"]))
+
+
+def version_delete(state, selected):
+    # Не используем переданный путь как цель удаления. Сверяем обе версии с последним сканированием.
+    rows = state["rows"]
+    chosen = [rows[k] for k in set(selected)]
+    if not chosen or any(not r["action"] or r["keep"] in selected for r in chosen):
+        raise ValueError(tr("Нужна повторная проверка", "Scan again"))
+    roots = [r["folder"] if r["action"]=="folder" else r["path"] for r in chosen]
+    if move_paths.dependencies(roots):
+        raise OSError(tr("Есть зависимости или запущенные программы", "Dependencies or running applications found"))
+    registered = [v for a in installed() for v in (a["location"], a["icon"], exe_of(a["cmd"])) if v]
+    refs = list(mv_records().values()) + registered + version_references()
+    for folder in mv_shortcut_roots():
+        if os.path.isdir(folder):
+            shortcuts = [dict(path=str(p)) for p in Path(folder).rglob("*.lnk") if not p.is_symlink()]
+            refs.extend(x["exe"] for x in move_paths.shell(shortcuts) if x.get("exe"))
+    removed, skipped = [], []
+    for row, path in zip(chosen,roots):
+        try:
+            keep = rows[row["keep"]]
+            if (protected(path) or nc(os.path.realpath(path)) != nc(path)
+                    or any(storage.inside(ref,path) for ref in refs)
+                    or any(storage.inside(path,root) for root in registered if os.path.isdir(root))
+                    or old_versions.fingerprint(row["path"]) != row["identity"]
+                    or old_versions.fingerprint(keep["path"]) != keep["identity"]
+                    or not version_metadata_matches(row) or not version_metadata_matches(keep)
+                    or storage.inside(keep["path"], path)):
+                raise OSError(path)
+            if row["action"]=="folder":
+                if (not mv_busy([keep["folder"]]) or mv_busy([path]) or mv_uninstaller(path)
+                        or old_versions.package(path,Path(row["path"]).name)!=(row["size"],row["signature"])):
+                    raise OSError(path)
+                check_driver_folder(path)
+            if not recycle(path, undo=True):
+                raise OSError(path)
+            removed.append(row["path"])
+            row["action"] = ""
+            if MVS and row["folder"] in MVS.apps and not mv_exes(row["folder"]):
+                mv_forget(row["folder"])
+        except OSError:
+            skipped.append(path)
+    return dict(removed=removed, skipped=skipped)
+
+
+HISTORY_LOCK = threading.Lock()
+
+
+def history_rows():
+    try:
+        rows = json.loads(STATE.with_name("history.json").read_text("utf8"))
+        return [r for r in rows if isinstance(r, dict) and isinstance(r.get("time"), (float, int))][:200]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def remember(kind, **fields):
+    """История не служит источником путей для изменения файлов. Повторный перенос проверяется заново."""
+    try:
+        with HISTORY_LOCK:
+            row = dict(time=time.time(), kind=kind, **fields)
+            atomic_json(STATE.with_name("history.json"), [row] + history_rows()[:199])
+    except (OSError, TypeError, ValueError):
+        pass  # Не прерывать завершение уже выполненной операции
+
+
+def availability(a, running=None):
+    path = a["path"]
+    if not os.path.isdir(path) or a.get("home") and not matching_link(a["home"], path):
+        return "broken"
+    if protected(path) or nc(os.path.realpath(path)) != nc(path):
+        return "locked"
+    try:
+        check_driver_folder(path)
+    except OSError:
+        return "locked"
+    if running is None:
+        running = [exe for _, exe in mv_busy([path, mv_home(a)])]
+    if any(storage.inside(p, root) for p in running for root in (path, mv_home(a))):
+        return "busy"
+    return "moved" if a.get("home") else "ready"
+
+
+RISKY = {"Предыдущая версия Windows", "Корзина", "Остатки обновлений Windows"}
+EXTRA_CLEAN = {"Кэш шейдеров", "Отчёты об ошибках", "Медиакэш Adobe"}
+
+
+def clean_parts(cat):
+    if cat[0] == "Браузеры":
+        names = ["Chrome", "Microsoft Edge", "Яндекс Браузер", "Brave", "Firefox", "Opera"]
+        paths = [cat[1][i:i+3] for i in range(0,12,3)] + [[p] for p in cat[1][12:]]
+        return [(name, pats, cat[2]) for name,pats in zip(names,paths)]
+    if cat[0] == "Steam / Epic / Discord":
+        return [("Steam",cat[1][:1],cat[2]), ("Epic Games",cat[1][1:2],cat[2]),
+                ("Discord",cat[1][2:],cat[2])]
+    if isinstance(cat[1], list) and len(cat) == 5:
+        return [(p, [p], cat[2]) for p in dict.fromkeys(cat[1])]
+    return []
+
+
+def clean_selection(selection, confirmed):
+    # Клиент указывает индексы шаблонов, а не произвольные пути.
+    if selection is None:
+        st = load()["cats"]
+        selection = {str(i):"all" for i,c in enumerate(CATEGORIES) if c[0] not in RISKY and st.get(c[0], c[3])}
+    if not isinstance(selection, dict):
+        raise ValueError(tr("Проверь выбранные категории", "Review the selected categories"))
+    result = []
+    for i, cat in enumerate(CATEGORIES):
+        indices = selection.get(str(i))
+        if indices is None:
+            continue
+        if cat[0] in RISKY and confirmed is not True:
+            raise ValueError(tr("Подтверди необратимую очистку", "Confirm irreversible cleanup"))
+        parts = clean_parts(cat)
+        if indices == "all":
+            result.append(cat)
+        elif isinstance(indices, list) and indices and all(type(j) is int and 0 <= j < len(parts) for j in indices):
+            pats = [p for j in sorted(set(indices)) for p in parts[j][1]]
+            result.append((cat[0], pats, *cat[2:]))
+        else:
+            raise ValueError(cat[0])
+    return result
+
+
+def app_cache(a):
+    family = app_family(a)
+    for cat in CATEGORIES:
+        if cat[0] not in ("Браузеры", "Steam / Epic / Discord"):
+            continue
+        for part in clean_parts(cat):
+            if not all(storage.inside(p,L) or storage.inside(p,R) for p in part[1]):
+                continue
+            if family and family == part[0].lower():
+                return part
+            if (norm(part[0]) in ("chrome","microsoftedge","brave","steam","opera")
+                    and norm(a["name"]) in (norm(part[0]), "google"+norm(part[0]))
+                    and norm(Path(mv_home(a)).name) in (norm(part[0]), "application", "edge", "browser")):
+                return part
+
+
+def app_storage(a):
+    roots = data_roots()
+    home = mv_home(a)
+    candidates = storage.discover(mv_matcher(a), roots, [])
+    profiles = profile_paths(app_family(a))
+    tracked = mv_moved()
+    uid = data_key(home)
+    paths = [k for k,d in tracked.items() if data_target(d) and uid in nc(d).split(os.sep)]
+    exact = {nc(p) for p in paths + profiles}
+    out, seen = [], [nc(a["path"])]
+    for p in sorted(paths + profiles + candidates, key=lambda p:(nc(p) not in exact, len(p))):
+        real = os.path.realpath(p)
+        if (not os.path.isdir(real) or protected(real)
+                or any(storage.inside(real,q) or storage.inside(q,real) for q in seen)):
+            continue
+        if nc(p) != nc(real) and not any(nc(k)==nc(p) and nc(v)==nc(real) for k,v in tracked.items()):
+            continue
+        seen.append(nc(real))
+        out.append(dict(path=real, original=p, size=mv_measure(real)[0], known=nc(p) in exact))
+    cache = app_cache(a)
+    size = mv_measure(a["path"])[0]
+    history = [h for h in history_rows() if h.get("kind") in ("move","cache","check") and
+               any(p and nc(p) in (nc(home),nc(a["path"])) for p in (h.get("home"),h.get("path")))][:5]
+    return dict(size=size, data=out, history=history, cache=scan(cache) if cache else None, cachePaths=cache[1] if cache else [],
+                state=availability(a), total=size+sum(i["size"] for i in out if i["known"]))
+
+
 class Api:
     """Методы, которые вызывает интерфейс (ui.html) через pywebview."""
+
+    def can_move(self, app_id):
+        a = MVS and MVS.apps.get(app_id)
+        return availability(a) if a else "broken"
+
+    def overview(self):
+        links = mv_records()
+        active = mv_moved()
+        return dict(drives=mv_drives(), history=history_rows(),
+                    links=[dict(home=k,path=v,ok=k in active,profile=data_target(v)) for k,v in links.items()])
+
+    def category_info(self, index):
+        cat = CATEGORIES[index]
+        return [dict(name=p[0],size=scan(p)) for p in clean_parts(cat)]
+
+    def app_storage(self, app_id):
+        a = MVS and MVS.apps.get(app_id)
+        if not a:
+            raise ValueError(tr("Обнови список", "Refresh the list"))
+        return app_storage(a)
+
+    def app_cache_clear(self, app_id):
+        with MOVE_LOCK:
+            a = MVS and MVS.apps.get(app_id)
+            cache = a and app_cache(a)
+            if not cache or availability(a) not in ("ready","moved"):
+                return {"error": tr("Закрой программу и проверь путь", "Close the program and check its path")}
+            result = dict(skipped=0, errors=[])
+            result["size"] = clean(cache, report=result)
+            remember("cache", name=a["name"], path=a["path"], size=result["size"], partial=bool(result["skipped"]))
+            return result
+
+    def open_bin(self):
+        subprocess.Popen(["explorer.exe", "shell:RecycleBinFolder"])
+
+    def history_clear(self):
+        with HISTORY_LOCK:
+            atomic_json(STATE.with_name("history.json"), [])
+
+    def windows_packages(self):
+        try:
+            state = windows_apps.inventory(ps_utf8)
+            state["profiles"] = windows_apps.orphan_profiles(state, L)
+            return state
+        except (ValueError, OSError) as e:
+            return {"error":str(e)}
+
+    def windows_remove(self, name, future=False):
+        try:
+            state = windows_apps.remove(ps_utf8, name, future)
+            remember("package", name=name, partial=bool(state.get("error")))
+            state["profiles"] = windows_apps.orphan_profiles(state, L)
+            return state
+        except (ValueError, OSError) as e:
+            return {"error":str(e)}
+
+    def windows_profile(self, name):
+        with MOVE_LOCK:
+            try:
+                state = self.windows_packages()
+                row = next((r for r in state.get("profiles",[]) if r["id"] == name), None)
+                if not row:
+                    raise OSError(tr("Профиль недоступен", "Profile unavailable"))
+                path = row["path"]
+                exe = "msedge.exe" if name=="Microsoft.MicrosoftEdge.Stable" else "olk.exe"
+                code, output = ps_utf8(f"Get-Process -Name '{exe[:-4]}' -ErrorAction SilentlyContinue | ForEach-Object {{$_.Id}};exit 0")
+                if (code or output.strip() or protected(path) or any(storage.inside(k,path) for k in mv_records())
+                        or not recycle(path, undo=True)):
+                    raise OSError(tr("Профиль занят или защищён", "Profile in use or protected"))
+                remember("recycle", path=path, name=name)
+                return self.windows_packages()
+            except (ValueError, OSError) as e:
+                return {"error":str(e)}
+
+    def versions_start(self, letters=None, full=False):
+        global VERSIONS
+        with VERSION_LOCK:
+            if VERSIONS.get("busy"):
+                raise ValueError(tr("Проверка уже идёт", "Scan in progress"))
+            roots = [d["root"] for d in mv_drives() if d["fs"].upper() in ("NTFS","REFS")
+                     and (d["letter"] in letters if isinstance(letters,list) else d["system"])]
+            if not roots:
+                raise ValueError(tr("Выбери доступный диск", "Select an available drive"))
+            VERSIONS = dict(busy=True,dirs=0,denied=0,cancel=False,error="",rows={},groups=[],
+                            roots=roots,full=bool(full),hits=0,reads=0)
+            threading.Thread(target=version_scan,args=(VERSIONS,),daemon=True).start()
+
+    def versions_status(self):
+        return {k:v for k,v in VERSIONS.copy().items() if k!="rows" and (k!="groups" or not VERSIONS["busy"])}
+
+    def versions_stop(self):
+        VERSIONS["cancel"] = True
+
+    def versions_delete(self, selected):
+        with VERSION_LOCK, MOVE_LOCK:
+            try:
+                if VERSIONS.get("busy",True) or VERSIONS.get("cancel"):
+                    raise ValueError(tr("Повтори проверку", "Scan again"))
+                result = version_delete(VERSIONS, selected)
+                remember("versions", names=result["removed"], partial=bool(result["skipped"]))
+                return result
+            except Exception as e:
+                return {"error":str(e)}
 
     def get(self):
         st = load()
         return {**self.sysinfo(), "applied": bool(st["applied"]), "agent": agent_alive(),
-                "cats": [{"name": c[0], "note": c[4], "on": st["cats"].get(c[0], c[3])} for c in CATEGORIES],
+                "cats": [{"name": c[0], "note": c[4], "on": c[0] not in RISKY and st["cats"].get(c[0], c[3]),
+                          "risk": 2 if c[0] in RISKY else 1 if c[0] in EXTRA_CLEAN else 0,
+                          "parts": len(clean_parts(c))} for c in CATEGORIES],
                 "areas": [{"flag": f, "name": n, "note": t} for f, n, t in RAM_AREAS],
                 "kinds": [k[0] for k in KINDS] + ["Другое"], "ext_kinds": KIND_OF, "lang": lang_of(st), "version": VERSION,
-                "mask": st["ram_mask"], **{k: st[k] for k in ("auto_on", "auto_pct", "int_on", "int_min", "tray_on", "ask_delete", "menu_on", "hook_on", "ask_left")}}
+                "mask": st["ram_mask"], **{k: st[k] for k in ("auto_on", "auto_pct", "int_on", "int_min", "tray_on", "startup", "theme", "version_drives", "board_sort", "board_reverse", "ask_delete", "menu_on", "hook_on", "ask_left")}}
 
     def sysinfo(self):
         return {"timer": query_timer(), "plan": plan_name()}
 
     def agent(self):
-        return agent_running()
+        return agent_alive()
 
     def auto_last(self):
         try:
@@ -2521,12 +3835,16 @@ class Api:
             st = load()
             st[key] = value
             save(st)
-        if key in ("auto_on", "int_on", "tray_on"):
+        if key in ("auto_on", "int_on", "tray_on", "startup"):
             sync_agent(st)
         if key == "menu_on":
             sync_menu(value)
         if key == "hook_on":
             sync_hooks(value)
+        if key == "theme":
+            h = find_window()
+            if h:
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(h, 20, byref(ctypes.c_int(value == "dark")), 4)
         if key == "lang":
             import webview
             webview.windows[0].set_title(TITLES[value])
@@ -2542,36 +3860,44 @@ class Api:
             out.append(scan(c))
         return out
 
-    def clean_disk(self):
-        st = load()["cats"]
-        cats, freed = [c for c in CATEGORIES if st.get(c[0], c[3])], 0
+    def clean_disk(self, selection=None, confirmed=False):
+        cats = clean_selection(selection, confirmed)
+        report = {"removed": 0, "skipped": 0, "errors": []}
+        before = {d["path"]: d["free"] for d in self.drives()}
         prog("", frac=0)
         for i, c in enumerate(cats):
-            base = i / max(1, len(cats))
+            base = i / len(cats)
             prog(c[0], 0, 0, base)
-            freed += clean(c, lambda d, n: prog(c[0], d, n, base + d / max(1, n) / len(cats)))
+            try:
+                report["removed"] += clean(c, lambda d, n: prog(c[0], d, n, base + d / max(1, n) / len(cats)), report)
+            except OSError as e:
+                clean_issue(report, e)
         prog("", frac=1)
-        return freed
+        report["changes"] = {d["path"]: d["free"] - before[d["path"]] for d in self.drives() if d["path"] in before}
+        remember("cleanup", size=report["removed"], names=[c[0] for c in cats], partial=bool(report["skipped"]))
+        return report
 
     def clean_ram(self):
         prog("", frac=0)
         r = clean_ram(load()["ram_mask"])
+        remember("ram", size=r)
         prog("", frac=1)
         return r
 
     def antilag(self):
-        st, nv = load(), 0
+        st = load()
         if st["applied"]:
             disable(st["applied"])
             st["applied"], ok = None, [True, True]
         else:
             st["applied"] = enable()
             ok = ["power" in st["applied"], "bcd" in st["applied"]]
-            nv = clean(NV_CACHE)
+
         save(st)
         sync_agent(st)
-        running = agent_running()
-        return {"on": bool(st["applied"]), "ok": ok + [running == wanted(st)], "agent": running, "nv": nv}
+        running = agent_alive() or agent_running()
+        remember("optimization", enabled=bool(st["applied"]), partial=not all(ok) or running != wanted(st))
+        return {"on": bool(st["applied"]), "ok": ok + [running == wanted(st)], "agent": running}
 
     def drives(self):
         found, mask = [], k32.GetLogicalDrives()
@@ -2580,7 +3906,7 @@ class Api:
             if mask >> i & 1 and k32.GetDriveTypeW(p) in (2, 3):  # съёмный, жёсткий
                 try:
                     u = shutil.disk_usage(p)
-                    found.append({"path": p, "total": u.total, "free": u.free})
+                    found.append({"path": p, "total": u.total, "free": u.free, "hdd": is_hdd(p[:2])})
                 except OSError:
                     pass  # кардридер без карты
         return found
@@ -2593,7 +3919,7 @@ class Api:
     def tree_start(self, path):
         global TREE
         if not (TREE and TREE.running):
-            TREE = Scan(path)
+            TREE = Scan(os.path.realpath(path))
             threading.Thread(target=tree_walk, args=(TREE,), daemon=True).start()
 
     def tree_cancel(self):
@@ -2635,15 +3961,40 @@ class Api:
         subprocess.Popen(f'explorer /select,"{path}"')
 
     def tree_delete(self, path, forever=False):
-        if protected(path):
-            return {"ok": False, "error": "Это системная папка, её удалять нельзя", "freed": 0}
-        if wipe(path) if forever else recycle(path):
-            return {"ok": True, "freed": tree_forget(TREE, path)}
-        if os.path.isdir(path):  # удалилась только часть: пересчитать папку, чтобы схема не врала
-            freed = tree_refresh(TREE, path)
-            if freed:
-                return {"ok": False, "error": "Часть файлов занята и не удалилась", "freed": freed}
-        return {"ok": False, "error": "Не получилось: файл занят или удаление отменено", "freed": 0}
+        t = TREE
+        result = {"ok": False, "removed": 0, "before": None, "after": None, "error": ""}
+        try:
+            if not scanned_item(t, path):
+                result["error"] = tr("Системный путь, ссылка или объект вне сканирования. Обнови скан.",
+                                     "Protected path, link or item outside this scan. Rescan the folder.")
+                return result
+            result["before"] = shutil.disk_usage(t.path).free
+            errors = []
+            full = lp(path)
+            try:
+                os.lstat(full)
+            except FileNotFoundError:
+                tree_forget(t, path)
+                result["error"] = tr("Объект уже отсутствует", "Item is already missing")
+            else:
+                if forever:
+                    wipe(full, errors)
+                else:
+                    recycle(path)
+                try:
+                    os.lstat(full)
+                except FileNotFoundError:
+                    result.update(ok=True, removed=tree_forget(t, path))
+                else:
+                    if os.path.isdir(full) and nc(os.path.realpath(path)) == nc(path):
+                        result["removed"] = max(0, tree_refresh(t, path))
+                    result["error"] = "\n".join(errors) or tr("Файл занят, нет доступа или удаление отменено",
+                                                               "File in use, access denied or deletion cancelled")
+            result["after"] = shutil.disk_usage(t.path).free
+            remember("erase" if forever else "recycle", path=path, size=result["removed"], partial=not result["ok"])
+        except (OSError, ValueError) as e:
+            result.update(ok=False, error=str(e))
+        return result
 
     def tree_export(self):
         import webview
@@ -2709,13 +4060,15 @@ class Api:
         return {"path": path, "id": find_app(path)}
 
     def uninstall_start(self, app_id):
-        global PROC
+        global PROC, UNINSTALLING
         a = APPS.get(app_id)
         if not a or is_hook(a["cmd"]):
             return tr("Не нашлась команда удаления этой программы", "This program's uninstall command was not found")
         unhook(a)  # своему удалителю программа достаётся с реестром как был; если удаление отменят — перехватим снова
         try:
             PROC = subprocess.Popen(uninstall_cmd(a["cmd"]))
+            remember("uninstall", name=a["name"])
+            UNINSTALLING = a.copy()  # другое сканирование может обновить APPS, пока работает удалитель
         except (OSError, KeyError) as e:
             return str(e)
 
@@ -2725,7 +4078,10 @@ class Api:
 
     def leftovers(self, app_id):
         global LEFT
-        items = leftovers(APPS[app_id])
+        app = APPS.get(app_id) or (UNINSTALLING if UNINSTALLING and UNINSTALLING["id"] == app_id else None)
+        if not app:
+            raise ValueError(tr("Обнови список программ", "Refresh the app list"))
+        items = leftovers(app)
         LEFT = {i["path"]: i for i in items}
         return items
 
@@ -2737,12 +4093,21 @@ class Api:
         return items
 
     def leftovers_delete(self, paths):
-        roots, done, freed = file_roots(), 0, 0
-        for p in paths:
-            if p in LEFT and remove_leftover(LEFT[p], roots):  # удаляем только то, что сами нашли
-                done += 1
-                freed += LEFT[p]["size"] or 0
-        return {"done": done, "failed": len(paths) - done, "freed": freed}
+        roots, done, recycled, failed = file_roots(), 0, 0, []
+        for p in dict.fromkeys(paths):
+            item = LEFT.get(p)
+            try:
+                if item and remove_leftover(item, roots):
+                    done += 1
+                    recycled += item["size"] or 0
+                    LEFT.pop(p, None)
+                    continue
+            except OSError as e:
+                failed.append(str(e))
+                continue
+            failed.append(p)
+        remember("leftovers", size=recycled, partial=bool(failed))
+        return {"done": done, "failed": len(failed), "recycled": recycled, "errors": failed[:5]}
 
 
     # ---------- перенос программ ----------
@@ -2762,7 +4127,7 @@ class Api:
         Размеры — все посчитанные на сейчас."""
         s = MVS
         out = {"running": s.running, "phase": s.phase, "dirs": s.dirs, "current": s.current, "error": s.error,
-               "gen": s.gen, "cached": s.cached}
+               "gen": s.gen, "cached": s.cached, "warnings": getattr(s, "warnings", [])}
         apps = list(s.apps.values())
         if gen != s.gen:
             have, out["reset"] = 0, True
@@ -2789,31 +4154,89 @@ class Api:
             save(st)
         return {"target": path}
 
-    def mv_check(self, app_id, letter):
-        return mv_plan(MVS and MVS.apps.get(app_id), letter)
+    def mv_install_undo(self, link):
+        try:
+            undo_prepare(link)
+        except (ValueError, OSError) as e:
+            return str(e)
 
-    def mv_go(self, app_id, letter, kill=False):
-        """Запустить перенос. Вернёт текст ошибки или None."""
-        global MVJ
-        if MVJ and MVJ.phase not in ("done", "error", "cancelled"):
-            return tr("Уже идёт перенос", "Another move is in progress")
+    def mv_install_roots(self):
+        return list(install_roots())
+
+    def mv_install(self, base, folder, letter, expected=None):
+        try:
+            if expected is None:
+                return install_plan(base, folder, letter)
+            return prepare_install(base, folder, letter, expected)
+        except (ValueError, OSError) as e:
+            return {"error": str(e)}
+
+    def mv_add_data(self, app_id, letter, mode="maximum"):
+        import webview
         a = MVS and MVS.apps.get(app_id)
-        plan = mv_plan(a, letter)
-        if plan.get("error"):
-            return plan["error"]
-        if plan["busy"]:
-            if not kill:
-                return tr("Программа запущена", "The program is running")
-            mv_kill([plan["src"], plan["link"]])
-            time.sleep(1)
-            if mv_busy([plan["src"], plan["link"]]):
-                return tr("Не получилось закрыть программу", "Could not close the program")
-        MVJ = MvJob(a, plan)
-        threading.Thread(target=mv_job, args=(MVJ,), daemon=True).start()
+        if not a:
+            return {"error": tr("Обнови список", "Refresh the list")}
+        choice = webview.windows[0].create_file_dialog(webview.FileDialog.FOLDER)
+        if not choice:
+            return None
+        path = os.path.normpath(choice if isinstance(choice, str) else choice[0])
+        if (path[:2].upper() == letter or path[:2].upper() not in {d["letter"] for d in mv_drives()} or
+                mv_shared(a, path) or _is_link(path) or not os.path.isdir(path)):
+            return {"error": tr("Нужна отдельная папка данных на другом диске", "Choose a dedicated data folder on a different drive")}
+        MV_MORE.setdefault(data_key(mv_home(a)), {})[nc(path)] = path
+        return mv_plan(a, letter, mode=mode)
+
+    def mv_check(self, app_id, letter, mode="maximum"):
+        return mv_plan(MVS and MVS.apps.get(app_id), letter, mode=mode)
+
+    def mv_portable(self, app_id, restore=False):
+        try:
+            if not MVJ or not MVJ.result or MVJ.result.get("dest") != app_id:
+                raise ValueError(app_id)
+            return mv_portable(MVJ, restore)
+        except (KeyError, ValueError, OSError, subprocess.SubprocessError) as e:
+            return {"error": str(e)}
+
+    def mv_go(self, app_id, letter, kill=False, include_data=False, expected=None, mode="maximum"):
+        global MVJ
+        if not MOVE_LOCK.acquire(blocking=False):
+            return tr("Уже идёт перенос", "Another move is in progress")
+        started = False
+        try:
+            a = MVS and MVS.apps.get(app_id)
+            plan = mv_plan(a, letter, include_data, expected, mode)
+            if plan.get("error"):
+                return plan["error"]
+            if not plan["parts"] and not plan["refresh"]:
+                return tr("Выбери папки для переноса", "Select folders to move")
+            if plan["parts"] and plan["size"] + 256 * 2 ** 20 > plan["free"]:
+                return tr("Не хватает места с учётом запаса 256 МБ", "Not enough space including the 256 MB reserve")
+            if expected is not None and expected != [[p["src"], p["dest"]] for p in plan["parts"]]:
+                return tr("Пути изменились, проверь перенос ещё раз", "Paths have changed. Review the move again")
+            if plan["busy"] and plan["parts"]:
+                if plan["dataOnly"] or len(plan["parts"])>1:
+                    return tr("Сначала закрой программу и её фоновые процессы", "Close the program and background processes first")
+                if not kill:
+                    return tr("Программа запущена", "The program is running")
+                paths = [a["path"], a["home"]]
+                mv_kill(paths)
+                time.sleep(1)
+                if mv_busy(paths):
+                    return tr("Не получилось закрыть программу", "Could not close the program")
+            MVJ = MvJob(a, plan)
+            threading.Thread(target=mv_job, args=(MVJ,), daemon=True).start()
+            started = True
+        except (ValueError, OSError) as e:
+            return str(e)
+        finally:
+            if not started:
+                MOVE_LOCK.release()
 
     def mv_progress(self):
         j = MVJ
-        return {"phase": j.phase, "total": j.total, "copied": j.copied, "file": j.file, "error": j.error, "result": j.result}
+        phase = "clean" if j.phase == "done" and "item" not in j.result else j.phase
+        return {"phase": phase, "total": j.total, "copied": j.copied, "file": j.file, "error": j.error,
+                "scanned": j.scanned, "result": j.result if phase == "done" else None}
 
     def mv_uninstall(self, app_id):
         """Программа без записи в «Программах и компонентах», но со своим удалителем в папке (unins000.exe и подобные) — запустить его."""
@@ -2824,6 +4247,7 @@ class Api:
             return tr("Удалитель не нашёлся", "Uninstaller not found")
         try:
             MVU = subprocess.Popen([exe], cwd=a["path"])
+            remember("uninstall", name=a["name"])
         except OSError as e:
             return str(e)
 
@@ -2832,7 +4256,7 @@ class Api:
         a = MVS and MVS.apps.get(app_id)
         gone = not a or not os.path.isdir(a["path"]) or not mv_exes(a["path"])
         if gone and a:
-            if a["home"] and _is_link(a["home"]) and not os.path.isdir(a["path"]):
+            if a["home"] and matching_link(a["home"], a["path"]) and not os.path.isdir(a["path"]):
                 os.rmdir(a["home"])
             mv_forget(app_id)
         return {"running": bool(MVU and MVU.poll() is None), "gone": gone}
@@ -2842,21 +4266,31 @@ class Api:
         a = MVS and MVS.apps.get(app_id)
         if not a or not os.path.isdir(a["path"]):
             return {"error": tr("Папки программы уже нет", "The program folder is gone")}
-        if protected(a["path"]):
+        if protected(a["path"]) or nc(os.path.realpath(a["path"])) != nc(a["path"]):
             return {"error": tr("Это системная папка, её удалять нельзя", "This is a system folder and cannot be deleted")}
+        if not mv_exes(a["path"]) and any(old_versions.INSTALLER.search(f.name) for f in Path(a["path"]).glob("*.exe")):
+            return {"error":tr("Проверь установщики в разделе «Очистка диска» → «Старые версии»",
+                               "Review installers in Disk cleanup → Old versions")}
+        try:
+            check_driver_folder(a["path"])
+        except OSError as e:
+            return {"error": str(e)}
         paths = [a["path"], a["home"]]
         if mv_busy(paths):
             if not kill:
                 return {"busy": sorted({os.path.basename(p) for _, p in mv_busy(paths)}, key=str.casefold)}
             mv_kill(paths)
             time.sleep(1)
-        if not recycle(a["path"], undo=False):
+        before = shutil.disk_usage(a["path"]).free
+        if not recycle(a["path"], undo=True):
             return {"error": tr("Часть файлов занята и не удалилась", "Some files are in use and were not deleted")}
-        if a["home"] and _is_link(a["home"]):
+        if a["home"] and matching_link(a["home"], a["path"]):
             os.rmdir(a["home"])
-        mv_moved()  # забыть перенос, ссылки больше нет
+            mv_record(a["home"], a["home"])
+        remember("recycle", path=a["path"], name=a["name"])
         mv_forget(app_id)
-        return {"ok": True, "freed": a["size"] or 0}
+        after = shutil.disk_usage(a["path"][:3]).free
+        return {"ok": True, "before": before, "after": after}
 
     def mv_prune(self):
         """После удаления программы: убрать из списка тех, чьих папок больше нет."""
@@ -2882,27 +4316,47 @@ class Api:
 
     # ---------- окно без системного заголовка: свои кнопки и перетаскивание ----------
 
-    def win(self, what):
-        h = MAIN_HWND or find_window()
-        if not h:
-            return
-        u32 = ctypes.windll.user32
-        if what == "drag":  # как если бы потянули за заголовок: работают прилипание к краям и встряхивание
-            pt = wintypes.POINT()
-            u32.GetCursorPos(byref(pt))
-            u32.ReleaseCapture()
-            u32.PostMessageW(h, 0xA1, 2, (pt.y & 0xFFFF) << 16 | pt.x & 0xFFFF)  # WM_NCLBUTTONDOWN, HTCAPTION
-        elif what == "top":
-            u32.ReleaseCapture()
-            u32.PostMessageW(h, 0xA1, 12, 0)  # HTTOP: тянуть за верхний край
-        elif what == "min":
-            u32.ShowWindow(h, 6)
-        elif what == "max":
-            u32.ShowWindow(h, 9 if u32.IsZoomed(h) else 3)
-        elif what == "close":
-            u32.PostMessageW(h, 0x10, 0, 0)  # WM_CLOSE — как крестик Windows
-
     # ---------- драйверы ----------
+
+    def gpu_catalog(self, refresh=False):
+        return graphics.catalog(nvidia_cards(), refresh)
+
+    def gpu_install(self, number):
+        pkg=graphics.packages.get(number)
+        if not pkg:
+            raise ValueError(tr("Обнови каталог NVIDIA", "Refresh NVIDIA catalog"))
+        labels = {"download":tr("Скачиваю драйвер NVIDIA","Downloading NVIDIA driver"),
+                  "verify":tr("Проверяю подпись NVIDIA","Verifying NVIDIA signature"),
+                  "setup":tr("Заверши установку в окне NVIDIA","Complete setup in the NVIDIA window")}
+        def progress(step,n,total):
+            prog(labels[step],n,total,n/total*.9 if total else (.97 if step=="setup" else .91 if step=="verify" else 0))
+        prog("",frac=0)
+        code = graphics.install(number,nvidia_cards(),progress)
+        cards=nvidia_cards()
+        verified=any(c["name"]==pkg[2] and c["version"]==pkg[1] for c in cards)
+        remember("driverInstall",name="NVIDIA "+pkg[1],partial=not verified)
+        return dict(code=code,verified=verified)
+
+    def gpu_open(self, url):
+        graphics.open_source(url)
+
+    def nvidia(self):
+        cards = nvidia_cards()
+        return dict(cards=cards, resets=gpu_resets() if cards else None,notes=load()["gpu_notes"])
+
+    def gpu_note(self, version, note):
+        if not re.fullmatch(r"[0-9]{3}[.][0-9]{2}", version) or note not in ("stable","stutter",""):
+            raise ValueError(version)
+        with SAVE_LOCK:
+            st = load()
+            notes = dict(st["gpu_notes"])
+            if note:
+                notes[version] = note
+            else:
+                notes.pop(version,None)
+            st["gpu_notes"] = notes
+            save(st)
+            return notes
 
     def drv_scan(self):
         """Долго (Windows Update ищет до минуты): идёт в фоне, интерфейс спрашивает drv_state."""
@@ -2912,24 +4366,31 @@ class Api:
         def work():
             try:
                 prog("Ищу старые копии драйверов", frac=.05)
-                DRV["old"] = drv_old()
+                try:
+                    DRV["old"] = drv_old()
+                except Exception as e:
+                    DRV["old"],DRV["old_error"] = [],str(e)
                 prog("Спрашиваю Windows Update, какие драйверы новее", frac=.3)
                 DRV["updates"] = drv_updates()
+                remember("drivers", count=len(DRV["updates"]), old=len(DRV["old"]))
                 prog("", frac=1)
             except Exception as e:
                 DRV["error"] = str(e)
             finally:
                 DRV["running"] = False
 
-        DRV.update(running=True, error="", results=None)
+        DRV.update(running=True, error="", old_error="", updates=[],old=[],results=None)
         threading.Thread(target=work, daemon=True).start()
 
     def drv_state(self):
         return DRV
 
     def drv_install(self, ids):
+        if DRV["running"] or not ids or not set(ids).issubset({u["id"] for u in DRV["updates"] or []}):
+            raise ValueError(tr("Повтори проверку", "Check again"))
         prog("", frac=0)
         res = drv_install(ids)
+        remember("driverInstall", names=[r["title"] for r in res], partial=any(not r["ok"] for r in res))
         prog("", frac=1)
         done = {r["title"] for r in res if r["ok"]}
         DRV["updates"] = [u for u in DRV["updates"] or [] if u["title"] not in done]
@@ -2937,49 +4398,13 @@ class Api:
 
     def drv_clean(self, names):
         prog("", frac=0)
-        return drv_delete(names)
-
-    def win_move(self, dx, dy):
-        """Запасной способ двигать окно, если системное перетаскивание не подхватилось: сдвиг в пикселях экрана."""
-        h, r = MAIN_HWND or find_window(), wintypes.RECT()
-        if h and not ctypes.windll.user32.IsZoomed(h) and ctypes.windll.user32.GetWindowRect(h, byref(r)):
-            ctypes.windll.user32.SetWindowPos(h, None, r.left + int(dx), r.top + int(dy), 0, 0, 0x15)  # NOSIZE | NOZORDER | NOACTIVATE
+        result = drv_delete(names)
+        remember("driverClean", names=names)
+        return result
 
     def mv_cancel(self):
         if MVJ:
             MVJ.cancel = True
-
-
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-u32w = ctypes.WinDLL("user32")
-u32w.CallWindowProcW.restype = ctypes.c_ssize_t
-u32w.CallWindowProcW.argtypes = (ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-u32w.SetWindowLongPtrW.restype = ctypes.c_void_p
-u32w.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_void_p)
-u32w.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT)
-u32w.IsZoomed.argtypes = (wintypes.HWND,)
-_KEEP = []
-MAIN_HWND = 0
-
-
-def hide_caption(h):
-    """WM_NCCALCSIZE: отдаём клиентской части и полосу заголовка. Бока и низ остаются рамкой — за них окно тянется как обычно.
-    Развёрнутое окно Windows выдвигает за край экрана на толщину рамки — сверху её возвращаем, иначе срежется верх."""
-    old = None
-
-    def proc(hwnd, msg, wp, lp):
-        if msg == 0x83 and wp:
-            rc = ctypes.cast(lp, ctypes.POINTER(wintypes.RECT)).contents
-            top = rc.top
-            r = u32w.CallWindowProcW(old, hwnd, msg, wp, lp)
-            rc.top = top + (ctypes.windll.user32.GetSystemMetrics(33) + ctypes.windll.user32.GetSystemMetrics(92) if u32w.IsZoomed(hwnd) else 0)
-            return r
-        return u32w.CallWindowProcW(old, hwnd, msg, wp, lp)
-
-    cb = WNDPROC(proc)
-    _KEEP.append(cb)  # иначе сборщик мусора уберёт функцию, а Windows продолжит её звать
-    old = u32w.SetWindowLongPtrW(h, -4, ctypes.cast(cb, ctypes.c_void_p))  # GWLP_WNDPROC
-    u32w.SetWindowPos(h, None, 0, 0, 0, 0, 0x27)  # SWP_FRAMECHANGED | NOMOVE | NOSIZE | NOZORDER
 
 
 def gui(check=False):
@@ -2987,30 +4412,43 @@ def gui(check=False):
     import webview
     if "--updated" in sys.argv:
         time.sleep(2)  # старая версия ещё закрывается и держит мьютекс окна
-    if FROZEN:
+    if FROZEN and not check:
         drop_old(sys.executable)
-    ctypes.WinDLL("kernel32", use_last_error=True).CreateMutexW(None, False, "GameBoostWindow")
+    if not check:
+        ctypes.WinDLL("kernel32", use_last_error=True).CreateMutexW(None, False, "GameBoostWindow")
     if ctypes.get_last_error() == 183 and not check:  # ERROR_ALREADY_EXISTS — окно уже открыто, показать его
         u32 = ctypes.windll.user32
         if h := find_window():
             u32.ShowWindow(h, 9)  # SW_RESTORE
             u32.SetForegroundWindow(h)
         return
-    w = webview.create_window(TITLES[lang_of(load())], str(ASSETS / "ui.html"), js_api=Api(),
-                              width=1120, height=720, min_size=(900, 600), background_color="#191919")
+    class CheckApi(Api):
+        # При проверке интерфейса не меняем реестр, не забираем запрос удаления, не ходим за обновлениями.
+        def apps(self):
+            return []
+
+        def app_request(self):
+            return None
+
+        def update_check(self):
+            return None
+
+    work = wintypes.RECT()
+    ctypes.windll.user32.SystemParametersInfoW(48, 0, byref(work), 0)
+    width = max(900, min(1220, work.right-work.left-40))
+    height = max(600, min(820, work.bottom-work.top-40))
+    w = webview.create_window(TITLES[lang_of(load())], str(ASSETS / "ui.html"), js_api=CheckApi() if check else Api(), hidden=check,
+                              width=width, height=height, min_size=(900, 600), background_color="#1E1C1D")
 
     def titlebar():
-        """Окно без полосы заголовка: рамка, тень, скругления и прилипание к краям остаются системными (окно всё так же
-        «с заголовком» для Windows), а место заголовка отдаём интерфейсу — там свои кнопки, как в macOS."""
-        global MAIN_HWND
+        # Стандартная рамка Windows сохраняет системное меню, кнопки и Snap Layouts.
         w.events.shown.wait(10)
         try:
-            h = MAIN_HWND = int(w.native.Handle.ToInt64())  # своё окно, а не первое попавшееся с таким заголовком
+            h = int(w.native.Handle.ToInt64())
+            dark = int(load().get("theme") != "light")
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(h, 20, byref(ctypes.c_int(dark)), 4)
         except Exception:
-            h = find_window()
-        for attr, value in ((20, 1), (34, 0x1B1B1E), (33, 2)):  # тёмная тема, цвет рамки, скруглённые углы
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(h, attr, byref(ctypes.c_int(value)), 4)
-        hide_caption(h)
+            pass
 
     def probe():
         for _ in range(60):
@@ -3023,6 +4461,8 @@ def gui(check=False):
         os._exit(1)
 
     def started():
+        if check:
+            return probe()
         # из Temp нас запускает чужой установщик (копия exe как old-uninstaller.exe): этот путь в реестр и ярлык писать нельзя
         if FROZEN and not os.path.normcase(os.path.realpath(sys.executable)).startswith(os.path.normcase(os.path.realpath(tempfile.gettempdir())) + os.sep):
             programs = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
@@ -3032,11 +4472,11 @@ def gui(check=False):
                     (programs / f"{other}.lnk").unlink(missing_ok=True)
             threading.Thread(target=lambda: (make_shortcut(str(programs / f"{name}.lnk"), sys.executable),
                                              sync_menu(load()["menu_on"]), sync_hooks(load()["hook_on"])), daemon=True).start()
+        if FROZEN and wanted(load()) and not agent_alive():
+            subprocess.Popen(f'"{EXE}" {AGENT_ARGS}', env=fresh_env(), creationflags=subprocess.DETACHED_PROCESS)
         titlebar()
-        if check:
-            probe()
 
-    webview.start(started)
+    webview.start(started, icon=str(ASSETS / "icon.ico"))
 
 
 # ---------- самопроверка ----------
