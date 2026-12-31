@@ -649,6 +649,7 @@ section:not([hidden]){animation:page .22s cubic-bezier(.2,.7,.3,1)}
   <div class="meter" title="Загрузка оперативной памяти"><i id="ramBar"></i></div>
   <div class="body">
     <div id="auto"></div>
+    <p class="helper" id="autoPause" role="status" hidden></p>
     <p class="path" id="autoLast"></p>
     <details>
       <summary id="areasSummary">Что именно чистить</summary>
@@ -856,6 +857,8 @@ Object.assign(EN, {
   'Ещё {0}':'Show {0} more', 'Проверка завершена':'Check complete',
   'На показания влияют другие операции на диске.':'Other disk activity affects these readings.',
   'Проверь пути перенесённых программ':'Check moved program paths',
+  'Автоочистка на паузе, пока работает {0}. Ручная очистка может прервать рендер.':'Automatic cleanup is paused while {0} is running. Manual cleanup may interrupt rendering.',
+  'Автоочистка на паузе. Не удалось проверить запущенные программы.':'Automatic cleanup is paused. Could not check running programs.',
   'Отметь только ненужное. Среди папок могут быть профили, пароли и настройки.':'Select only what you no longer need. Folders may contain profiles, passwords and settings.',
   'Обработано — {0}':'Processed — {0}', 'В корзине — {0}':'In Recycle Bin — {0}',
   'Удаляю {0} из {1}…':'Deleting {0} of {1}…', 'Свободно на {0} {1} → {2} ({3})':'Free on {0} {1} → {2} ({3})',
@@ -1508,7 +1511,12 @@ async function setNum(key, v, min, max, flag) {
 }
 
 async function poll() {
-  const m = await api().mem();
+  const m = await api().mem(!$('s3').hidden && (S.auto_on || S.int_on));
+  const pause = $('autoPause');
+  pause.hidden = !m.pause;
+  pause.textContent = !m.pause ? '' : m.pause === 'unknown'
+    ? t('Автоочистка на паузе. Не удалось проверить запущенные программы.')
+    : t('Автоочистка на паузе, пока работает {0}. Ручная очистка может прервать рендер.', m.pause);
   $('ramText').textContent = t('Занято {0} из {1}', fmt(m.used), fmt(m.total));
   $('ramBar').style.width = m.load + '%';
   const a = await api().auto_last();

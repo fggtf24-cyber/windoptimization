@@ -37,6 +37,7 @@ function visit(id){
   document.querySelectorAll('.cell').forEach(c=>c.setAttribute('aria-current',c.dataset.view===(id==='s6'?'s7':id)?'page':'false'));
   if(['home','history','s8'].includes(id)) refreshOverview();
   if(id==='s8')gpuPanel();
+  if(id==='s3')poll();
   if(id==='s5'&&!mInfo&&$('mScan').hidden) mHome();
   if(id==='s2'&&!sizes.length) scan();
   if(id==='s6'||id==='s7'){

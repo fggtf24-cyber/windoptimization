@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import webview
 import gameboost as g
@@ -95,6 +96,17 @@ def check(window):
         js("window.uiErrors=[];window.onunhandledrejection=e=>uiErrors.push(String(e.reason.stack||e.reason));window.onerror=m=>uiErrors.push(m);void 0")
         wait("document.querySelectorAll('#cats .row').length > 0")
         wait("document.querySelectorAll('#homeDisks button').length===2")
+        with patch.object(g, "auto_pause_reason", return_value="After Effects"):
+            js("S.auto_on=true;visit('s3')")
+            wait("!$('autoPause').hidden && $('autoPause').textContent.includes('paused while After Effects')")
+            assert js("!$('ramBtn').disabled")
+            js("setLang('ru')")
+            wait("$('autoPause').textContent.includes('на паузе, пока работает After Effects')")
+        with patch.object(g, "auto_pause_reason", return_value=""):
+            js("poll();void 0")
+            wait("$('autoPause').hidden && !$('autoPause').textContent")
+        js("S.auto_on=false")
+        print("WebView automatic memory pause OK")
         js("setLang('ru');visit('s8')")
         assert js("document.getElementById('status').textContent==='Готово'")
         wait("document.querySelector('#gpu select')!==null")

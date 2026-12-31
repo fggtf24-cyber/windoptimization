@@ -285,8 +285,49 @@ def quit_agent(icon):
     os._exit(0)
 
 
-def auto_clean(mask):
-    AUTO_LOG.write_text(json.dumps({"time": time.time(), "freed": clean_ram(mask)}), "utf-8")
+RENDER_APPS = {
+    "afterfx.exe": "After Effects", "afterfx.com": "After Effects",
+    "aerender.exe": "After Effects", "aerendercore.exe": "After Effects",
+    "adobe media encoder.exe": "Adobe Media Encoder",
+}
+
+
+class ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * wintypes.MAX_PATH)]
+
+
+def auto_pause_reason():
+    """По имени процесса виден и фоновый рендер. При ошибке проверки пропускаем автоочистку."""
+    snapshot = k32e.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot == ctypes.c_void_p(-1).value:
+        return "unknown"
+    try:
+        entry = ProcessEntry(sizeof(ProcessEntry))
+        if not k32e.Process32FirstW(snapshot, byref(entry)):
+            return "unknown"
+        while True:
+            app = RENDER_APPS.get(entry.szExeFile.lower())
+            if app:
+                return app
+            if not k32e.Process32NextW(snapshot, byref(entry)):
+                return "" if ctypes.get_last_error() == 18 else "unknown"  # ERROR_NO_MORE_FILES
+    finally:
+        k32e.CloseHandle(snapshot)
+
+
+def auto_clean(st, load_pct, now, last, last_int):
+    threshold = st["auto_on"] and load_pct >= st["auto_pct"] and now - last >= 30
+    interval = st["int_on"] and now - last_int >= st["int_min"] * 60
+    # MemoryEmptyWorkingSets затрагивает все процессы. Проверяем перед самой очисткой.
+    if not (threshold or interval) or auto_pause_reason():
+        return last, last_int
+    freed = clean_ram(st["ram_mask"] & ~FREEZES)
+    AUTO_LOG.write_text(json.dumps({"time": now, "freed": freed}), "utf-8")
+    return now, now if interval else last_int
 
 
 def kill_other_agents():
@@ -322,13 +363,7 @@ def agent():
                 set_timer(timer)
                 icon.update_menu()
             now, m = time.time(), mem()
-            mask = st["ram_mask"] & ~FREEZES  # как Mem Reduct: авто — без «подвисающих» областей
-            if st["auto_on"] and m["load"] >= st["auto_pct"] and now - last >= 30:
-                auto_clean(mask)
-                last = now
-            if st["int_on"] and now - last_int >= st["int_min"] * 60:
-                auto_clean(mask)
-                last = last_int = now
+            last, last_int = auto_clean(st, m["load"], now, last, last_int)
             icon.title = tr(f"Яйцечист · таймер {query_timer():.2f} мс · RAM {m['load']}%", f"Yaytsechist · timer {query_timer():.2f} ms · RAM {m['load']}%")
             time.sleep(5)
             st = load(st)
@@ -1529,6 +1564,9 @@ class MoveCancelled(Exception):
 
 
 k32e = ctypes.WinDLL("kernel32", use_last_error=True)  # свой экземпляр: argtypes ниже не задевают остальной код
+k32e.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+k32e.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+k32e.Process32FirstW.argtypes = k32e.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
 k32e.OpenProcess.restype = wintypes.HANDLE
 k32e.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 k32e.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
@@ -3329,7 +3367,7 @@ def save(data):
 
 # ---------- обновление и язык ----------
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 REPO, ASSET = "fggtf24-cyber/yaytsechist", "Yaytsechist.exe"
 TITLES = {"ru": "Яйцечист", "en": "Yaytsechist"}
 
@@ -3825,8 +3863,8 @@ class Api:
         except (OSError, ValueError):
             return None
 
-    def mem(self):
-        return mem()
+    def mem(self, check_pause=False):
+        return {**mem(), "pause": auto_pause_reason() if check_pause else ""}
 
     def put(self, key, value):
         if key not in DEFAULTS or key == "applied":
